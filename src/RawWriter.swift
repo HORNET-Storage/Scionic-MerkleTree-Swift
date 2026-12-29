@@ -39,6 +39,12 @@ struct RawWriter {
         u64(hash.w1)
         u64(hash.w2)
         u64(hash.w3)
+        if hash.alg == .sha3_512 {
+            u64(hash.w4)
+            u64(hash.w5)
+            u64(hash.w6)
+            u64(hash.w7)
+        }
     }
 
     @inline(__always)

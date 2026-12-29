@@ -28,9 +28,9 @@ private let maxBranchItems: UInt64 = 16_384
 private let maxChunksPerAnswer: UInt64 = 256
 
 /// The bytes of a branch's frame that are there whatever it shows: its first
-/// byte, the list's count, the branch's start, how many items it shows, and how
-/// many nodes it carries.
-private let branchFixedBytes = 23
+/// byte, the hash algorithm byte, the list's count, the branch's start, how
+/// many items it shows, and how many nodes it carries.
+private let branchFixedBytes = 24
 
 
 
@@ -76,13 +76,13 @@ private func timesPlus(_ count: UInt64, _ each: Int, _ more: Int) -> Int {
 }
 
 /// The longest frame that shows `entries` entries of a folder.
-func folderBranchLimit(_ entries: UInt64) -> Int {
-    timesPlus(entries, Scionic.maxEntryBytes, branchFixedBytes + Scionic.maxCarriedNodes * (42 + Scionic.maxNameBytes))
+func folderBranchLimit(_ alg: HashAlg, _ entries: UInt64) -> Int {
+    timesPlus(entries, alg.maxEntryBytes, branchFixedBytes + Scionic.maxCarriedNodes * (alg.digestLen + 10 + Scionic.maxNameBytes))
 }
 
 /// The longest frame that shows `items` items of a file's list.
-func fileBranchLimit(_ items: UInt64) -> Int {
-    timesPlus(items, Scionic.listItemBytes, branchFixedBytes + Scionic.maxCarriedNodes * 40)
+func fileBranchLimit(_ alg: HashAlg, _ items: UInt64) -> Int {
+    timesPlus(items, alg.listItemBytes, branchFixedBytes + Scionic.maxCarriedNodes * (alg.digestLen + 8))
 }
 
 /// The most chunks that `length` bytes of a file can lie in. All of them but the
@@ -234,7 +234,7 @@ public final class Responder: Peer, @unchecked Sendable {
         guard let bytes = try store.get(.fileList, file) else {
             return nil
         }
-        guard let list = try? FileList(decoding: bytes), list.hash == file else {
+        guard let list = try? FileList(decoding: bytes, alg: file.alg), list.hash == file else {
             throw damaged("a stored file's list", file)
         }
         let most = recent
@@ -257,7 +257,7 @@ public final class Responder: Peer, @unchecked Sendable {
                 return nil
             }
             // Read and hashed once, for the list and for its tree.
-            guard let decoded = try? OpenFile(decoding: bytes), decoded.list.hash == file else {
+            guard let decoded = try? OpenFile(decoding: bytes, alg: file.alg), decoded.list.hash == file else {
                 throw damaged("a stored file's list", file)
             }
             open = decoded
@@ -274,7 +274,7 @@ public final class Responder: Peer, @unchecked Sendable {
         guard let bytes = try store.get(.folderList, folder) else {
             return nil
         }
-        guard let open = try? OpenFolder(decoding: bytes), open.list.hash == folder else {
+        guard let open = try? OpenFolder(decoding: bytes, alg: folder.alg), open.list.hash == folder else {
             throw damaged("a stored folder's list", folder)
         }
         let most = recent
@@ -379,7 +379,7 @@ public final class Responder: Peer, @unchecked Sendable {
             }
             let total = open.list.count
             if total == 0 {
-                return folderBranchFrame(.empty)
+                return folderBranchFrame(.empty(folder.alg))
             }
             if start >= total {
                 return outOfRange
@@ -554,10 +554,14 @@ public final class Remote {
     /// Asks the peer for the record of `root`, and checks it.
     public init(peer: any Peer, root: Root) throws {
         let frame = try askOne(peer, .record(root), limit: Scionic.maxRecordBytes)
-        guard Root.of(record: frame) == root else {
+        guard Root.of(alg: root.alg, record: frame) == root else {
             throw ScionicError.hashMismatch(what: "a record")
         }
-        self.record = try Record(decoding: frame)
+        let decoded = try Record(decoding: frame)
+        guard decoded.alg == root.alg else {
+            throw invalid("a record uses another hash algorithm than its root")
+        }
+        self.record = decoded
         self.peer = peer
         self.root = root
     }
@@ -571,7 +575,8 @@ public final class Remote {
     func entry(_ folder: Target, nameBytes name: [UInt8]) throws -> Entry? {
         try checkName(bytes: name)
         try folder.require(.folder)
-        let frame = try askOne(peer, .folderName(folder: folder.hash, name: name), limit: folderBranchLimit(1))
+        try folder.requireAlg(root.alg)
+        let frame = try askOne(peer, .folderName(folder: folder.hash, name: name), limit: folderBranchLimit(folder.alg, 1))
         guard case let .folderBranch(branch) = try Frame(decoding: frame) else {
             throw otherKind
         }
@@ -606,8 +611,9 @@ public final class Remote {
     /// empty folder gives none.
     public func entries(_ folder: Target, start: UInt64, count: UInt32) throws -> Entries {
         try folder.require(.folder)
+        try folder.requireAlg(root.alg)
         let request = Request.folderBranch(folder: folder.hash, start: start, count: count)
-        let frame = try askOne(peer, request, limit: folderBranchLimit(UInt64(count)))
+        let frame = try askOne(peer, request, limit: folderBranchLimit(folder.alg, UInt64(count)))
         guard case let .folderBranch(branch) = try Frame(decoding: frame) else {
             throw otherKind
         }
@@ -627,6 +633,7 @@ public final class Remote {
     /// taken.
     public func read(_ file: Target, offset: UInt64, length: UInt64, to sink: any ByteSink) throws {
         try file.require(.file)
+        try file.requireAlg(root.alg)
         let (end, overflow) = offset.addingReportingOverflow(length)
         guard !overflow, end <= file.size else {
             throw invalid("a stretch of bytes is outside the file")
@@ -635,7 +642,7 @@ public final class Remote {
         var at = offset
         while at < end {
             let request = Request.fileBytes(file: file.hash, offset: at, length: end - at)
-            let frame = try askOne(peer, request, limit: fileBranchLimit(mostChunksIn(chunking, end - at)))
+            let frame = try askOne(peer, request, limit: fileBranchLimit(file.alg, mostChunksIn(chunking, end - at)))
             guard case let .fileBranch(branch) = try Frame(decoding: frame) else {
                 throw otherKind
             }
@@ -703,6 +710,7 @@ public final class Remote {
     /// the file's size allows.
     public func have(_ file: Target) throws -> HaveMap {
         try file.require(.file)
+        try file.requireAlg(root.alg)
         let chunking = record.chunking
         let most = chunking.countBounds(size: file.size).most
         let limit = saturatingAdd(Int(clamping: (most + 7) / 8), 9)

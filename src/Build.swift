@@ -123,6 +123,8 @@ public final class Builder {
     let store: any Store
     /// How this builder chunks files.
     public let chunking: Chunking
+    /// Which hash algorithm this builder uses.
+    public let hash: HashAlg
     /// What the builder holds of a file that it reads: while the chunks of one
     /// window are hashed and kept, the file is read on into the other.
     private var windows = (current: Window(), next: Window())
@@ -135,15 +137,17 @@ public final class Builder {
     /// 64 MiB of a long file that it reads at a time; alone it holds up to
     /// 16 MiB. When the tree is finished, they look in the store for the chunks
     /// of its long lists.
-    public init(store: any Store, chunking: Chunking = .fastCDCv1, threads: Int = 0) {
+    public init(store: any Store, chunking: Chunking = .fastCDCv1, hash: HashAlg = .sha256, threads: Int = 0) {
         self.store = store
         self.chunking = chunking
+        self.hash = hash
         self.helpers = Helpers.forThreads(threads)
     }
 
-    init(store: any Store, chunking: Chunking, helpers: Helpers) {
+    init(store: any Store, chunking: Chunking, hash: HashAlg = .sha256, helpers: Helpers) {
         self.store = store
         self.chunking = chunking
+        self.hash = hash
         self.helpers = helpers
     }
 
@@ -167,7 +171,7 @@ public final class Builder {
             let chunks = settled(chunking, helpers, all, ended: true)
             var items: [ChunkRef] = []
             items.reserveCapacity(chunks.count)
-            try keepChunks(store, helpers, chunks, &items)
+            try keepChunks(store, hash, helpers, chunks, &items)
             return try keepList(items)
         }
     }
@@ -201,6 +205,7 @@ public final class Builder {
     func file(read: (UnsafeMutableRawBufferPointer) throws -> Int) throws -> Target {
         let store = self.store
         let chunking = self.chunking
+        let alg = self.hash
         let helpers = self.helpers
         var room = windowRoom(chunking, help: helpers.any)
         var behindInARow = 0
@@ -218,7 +223,7 @@ public final class Builder {
             // takes no more helpers than it has chunks, and leaves the others to
             // the files beside it.
             let most = ended ? chunks.count / 2 : min((settledTo + keptByEach - 1) / keptByEach, chunks.count)
-            let refilled = try keepChunksWhile(store, helpers, most, chunks, &items) { behind in
+            let refilled = try keepChunksWhile(store, alg, helpers, most, chunks, &items) { behind in
                 Result<(Int, Bool), any Error> {
                     carry(tail, into: next, room)
                     if ended {
@@ -245,7 +250,7 @@ public final class Builder {
     /// Keeps the list of a file whose chunks are kept, and says what the file
     /// is.
     private func keepList(_ items: [ChunkRef]) throws -> Target {
-        let list = try FileList(items: items)
+        let list = try FileList(alg: hash, items: items)
         if try !store.has(.fileList, list.hash) {
             try store.put(.fileList, list.hash, list.encode())
         }
@@ -255,7 +260,7 @@ public final class Builder {
     /// Keeps the folder with these entries, and says what it is. The entries
     /// may come in any order. Two entries with one name are an error.
     public func folder(_ entries: [Entry]) throws -> Target {
-        let list = try FolderList(entries: entries.sorted { bytesLess($0.nameBytes, $1.nameBytes) })
+        let list = try FolderList(alg: hash, entries: entries.sorted { bytesLess($0.nameBytes, $1.nameBytes) })
         if try !store.has(.folderList, list.hash) {
             try store.put(.folderList, list.hash, list.encode())
         }
@@ -270,6 +275,7 @@ public final class Builder {
     /// a tree goes through when it is taken in, and the totals in the record
     /// are what those checks counted.
     public func finish(top: Target, extra: ExtraData = ExtraData()) throws -> Root {
+        try top.requireAlg(hash)
         // The tree is measured with this builder's threads: the helpers that are
         // free look in the store for the chunks of a long list.
         let helping = helpers.take(Int.max)
@@ -277,7 +283,7 @@ public final class Builder {
         let totals = try Intake.measure(store, top: top, chunking: chunking, threads: helping + 1)
         let record = try Record(top: top, totals: totals, chunking: chunking, extra: extra)
         let bytes = record.encode()
-        let root = Root.of(record: bytes)
+        let root = Root.of(alg: hash, record: bytes)
         try store.put(.record, root.hash, bytes)
         return root
     }
@@ -285,8 +291,8 @@ public final class Builder {
 
 /// Hashes and keeps one chunk, and says what it is. A chunk that the store
 /// holds already is not written again.
-private func keepChunk(_ store: any Store, _ chunk: UnsafeRawBufferPointer) throws -> ChunkRef {
-    let item = try ChunkRef.of(chunk)
+private func keepChunk(_ store: any Store, _ alg: HashAlg, _ chunk: UnsafeRawBufferPointer) throws -> ChunkRef {
+    let item = try ChunkRef.of(alg, chunk)
     if try !store.has(.chunk, item.hash) {
         try store.put(.chunk, item.hash, chunk)
     }
@@ -297,12 +303,13 @@ private func keepChunk(_ store: any Store, _ chunk: UnsafeRawBufferPointer) thro
 /// they are to `items`, in their order. Helpers that are free take a share.
 private func keepChunks(
     _ store: any Store,
+    _ alg: HashAlg,
     _ helpers: Helpers,
     _ chunks: [UnsafeRawBufferPointer],
     _ items: inout [ChunkRef]
 ) throws {
     // A helper is worth starting only for a few chunks of its own.
-    try keepChunksWhile(store, helpers, chunks.count / 2, chunks, &items) { _ in }
+    try keepChunksWhile(store, alg, helpers, chunks.count / 2, chunks, &items) { _ in }
 }
 
 /// Hashes and keeps chunks as `keepChunks` does, with up to `most` helpers,
@@ -312,6 +319,7 @@ private func keepChunks(
 /// kept is the error, whatever `meanwhile` gave.
 private func keepChunksWhile<T>(
     _ store: any Store,
+    _ alg: HashAlg,
     _ helpers: Helpers,
     _ most: Int,
     _ chunks: [UnsafeRawBufferPointer],
@@ -324,7 +332,7 @@ private func keepChunksWhile<T>(
         // says nothing of how fast the store keeps.
         let done = meanwhile { false }
         for chunk in chunks {
-            items.append(try keepChunk(store, chunk))
+            items.append(try keepChunk(store, alg, chunk))
         }
         return done
     }
@@ -336,7 +344,7 @@ private func keepChunksWhile<T>(
     let work: @Sendable () -> Void = {
         while let index = dealer.take() {
             do {
-                let item = try keepChunk(store, lent.value[index])
+                let item = try keepChunk(store, alg, lent.value[index])
                 kept.with { $0[index] = item }
             } catch {
                 dealer.fail(error)
@@ -479,6 +487,8 @@ public struct BuildOptions: Sendable {
     /// How files are chunked. Every tree outside a test should be chunked by
     /// content, which is the default.
     public var chunking: Chunking
+    /// Which hash algorithm builds the tree. Defaults to `.sha256`.
+    public var hash: HashAlg
     /// Extra data for the tree's record.
     public var extra: ExtraData
     /// Writes the time of building into the record. Two builds of the same
@@ -492,12 +502,14 @@ public struct BuildOptions: Sendable {
 
     public init(
         chunking: Chunking = .fastCDCv1,
+        hash: HashAlg = .sha256,
         extra: ExtraData = ExtraData(),
         timestamp: Bool = false,
         workers: Int = 0,
         links: Links = .refuse
     ) {
         self.chunking = chunking
+        self.hash = hash
         self.extra = extra
         self.timestamp = timestamp
         self.workers = workers
@@ -528,7 +540,7 @@ public func build(
     } catch {
         throw ioError(error, "look at", path)
     }
-    let builder = Builder(store: store, chunking: options.chunking, threads: options.workers)
+    let builder = Builder(store: store, chunking: options.chunking, hash: options.hash, threads: options.workers)
     if !isFolder {
         return try builder.finish(top: builder.file(at: path), extra: extra)
     }
@@ -541,7 +553,7 @@ public func build(
     } catch {
         throw ioError(error, "open", path)
     }
-    let (folders, fileTargets) = try walkAndChunk(store, options.chunking, top, options.links, options.workers)
+    let (folders, fileTargets) = try walkAndChunk(store, options.chunking, options.hash, top, options.links, options.workers)
     // A folder is found after the folder it is in, so going backwards every
     // folder is made after the folders inside it.
     var folderTargets = [Target?](repeating: nil, count: folders.count)
@@ -847,6 +859,7 @@ private final class Waiting: @unchecked Sendable {
 private func walkAndChunk(
     _ store: any Store,
     _ chunking: Chunking,
+    _ hash: HashAlg,
     _ top: Held,
     _ links: Links,
     _ threads: Int
@@ -857,7 +870,7 @@ private func walkAndChunk(
     let helpers = Helpers(free: 0)
     if threads <= 1 {
         // One thread walks and chunks in turn.
-        let builder = Builder(store: store, chunking: chunking, helpers: helpers)
+        let builder = Builder(store: store, chunking: chunking, hash: hash, helpers: helpers)
         var targets: [Target] = []
         let found = try walk(top, links) { batch in
             for (index, name) in batch.files {
@@ -877,7 +890,7 @@ private func walkAndChunk(
         // A queue of its own runs on a thread of its own, so that no thread
         // waits for a file while another waits for a thread.
         DispatchQueue(label: "scionic.build.\(number)").async(group: group) {
-            let builder = Builder(store: store, chunking: chunking, helpers: helpers)
+            let builder = Builder(store: store, chunking: chunking, hash: hash, helpers: helpers)
             while let (batch, file) = waiting.next() {
                 do {
                     let target = try chunkFileIn(builder, batch.folder, file.name, waiting)

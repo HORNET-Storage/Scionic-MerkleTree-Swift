@@ -14,17 +14,17 @@ private struct Measured {
 }
 
 private let folderRows = [
-    Measured(count: 10, list: 610, branch: 300),
-    Measured(count: 1_000, list: 61_000, branch: 648),
-    Measured(count: 10_000, list: 610_000, branch: 880),
-    Measured(count: 1_000_000, list: 61_000_000, branch: 1228),
+    Measured(count: 10, list: 610, branch: 301),
+    Measured(count: 1_000, list: 61_000, branch: 649),
+    Measured(count: 10_000, list: 610_000, branch: 881),
+    Measured(count: 1_000_000, list: 61_000_000, branch: 1229),
 ]
 
 private let fileRows = [
-    Measured(count: 10, list: 360, branch: 219),
-    Measured(count: 1_000, list: 36_000, branch: 459),
-    Measured(count: 10_000, list: 360_000, branch: 619),
-    Measured(count: 500_000, list: 18_000_000, branch: 819),
+    Measured(count: 10, list: 360, branch: 220),
+    Measured(count: 1_000, list: 36_000, branch: 460),
+    Measured(count: 10_000, list: 360_000, branch: 620),
+    Measured(count: 500_000, list: 18_000_000, branch: 820),
 ]
 
 /// A number as the README writes it: 1,228.
@@ -51,7 +51,7 @@ final class ProofSizesTests: XCTestCase {
             XCTAssertTrue(printed.contains(want), "the example did not print \(want):\n\(printed)")
         }
         XCTAssertTrue(
-            printed.contains("49674x") && printed.contains("21978x"),
+            printed.contains("49634x") && printed.contains("21951x"),
             "the example did not print how much smaller the longest branches are:\n\(printed)"
         )
     }

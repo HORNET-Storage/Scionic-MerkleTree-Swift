@@ -51,7 +51,7 @@ private final class Tricky: Store, @unchecked Sendable {
 }
 
 private func holdsChunk(_ store: MemoryStore, _ bytes: [UInt8]) throws -> Bool {
-    try store.has(.chunk, ChunkRef.of(bytes).hash)
+    try store.has(.chunk, ChunkRef.of(.sha256, bytes).hash)
 }
 
 final class SwapTests: XCTestCase {
@@ -149,7 +149,7 @@ final class SwapTests: XCTestCase {
         // and waits for its turn, while the file after it is written.
         let moments: [(String, (kind: Stored, hash: Hash))] = [
             ("held", (.folderList, folder.hash)),
-            ("waiting", (.chunk, try ChunkRef.of(last).hash)),
+            ("waiting", (.chunk, try ChunkRef.of(.sha256, last).hash)),
         ]
         for (moment, watched) in moments {
             let dest = temp.join("dest-\(moment)")

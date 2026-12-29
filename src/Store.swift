@@ -198,10 +198,14 @@ func loadRecord(_ store: any Store, _ root: Root) throws -> Record? {
     guard let bytes = try store.get(.record, root.hash) else {
         return nil
     }
-    guard Root.of(record: bytes) == root else {
+    guard Root.of(alg: root.alg, record: bytes) == root else {
         throw damaged("a stored record", root.hash)
     }
-    return try Record(decoding: bytes)
+    let record = try Record(decoding: bytes)
+    guard record.alg == root.alg else {
+        throw damaged("a stored record", root.hash)
+    }
+    return record
 }
 
 /// A list read from a store has to hold the bytes its parent gave it.
@@ -219,7 +223,7 @@ func loadFolder(_ store: any Store, _ folder: Target) throws -> FolderList? {
         return nil
     }
     let what = "a stored folder's list"
-    guard let list = try? FolderList(decoding: bytes), list.hash == folder.hash else {
+    guard let list = try? FolderList(decoding: bytes, alg: folder.alg), list.hash == folder.hash else {
         throw damaged(what, folder.hash)
     }
     try confirmSize(list.size, folder, what)
@@ -234,7 +238,7 @@ func loadFile(_ store: any Store, _ file: Target) throws -> FileList? {
         return nil
     }
     let what = "a stored file's list"
-    guard let list = try? FileList(decoding: bytes), list.hash == file.hash else {
+    guard let list = try? FileList(decoding: bytes, alg: file.alg), list.hash == file.hash else {
         throw damaged(what, file.hash)
     }
     try confirmSize(list.size, file, what)
@@ -246,7 +250,7 @@ func checkChunk(_ item: ChunkRef, _ bytes: ArraySlice<UInt8>, _ what: String) th
     guard bytes.count == Int(item.length) else {
         throw ScionicError.sizeMismatch(what: what, expected: UInt64(item.length), actual: UInt64(bytes.count))
     }
-    guard Hash.of(bytes) == item.hash else {
+    guard Hash.of(item.alg, bytes) == item.hash else {
         throw ScionicError.hashMismatch(what: what)
     }
 }
@@ -256,7 +260,7 @@ func checkChunk(_ item: ChunkRef, _ bytes: UnsafeRawBufferPointer, _ what: Strin
     guard bytes.count == Int(item.length) else {
         throw ScionicError.sizeMismatch(what: what, expected: UInt64(item.length), actual: UInt64(bytes.count))
     }
-    guard Hash.of(bytes) == item.hash else {
+    guard Hash.of(item.alg, bytes) == item.hash else {
         throw ScionicError.hashMismatch(what: what)
     }
 }
@@ -318,7 +322,7 @@ func lendChunk(_ store: any Store, _ item: ChunkRef, to body: (UnsafeRawBufferPo
 /// not hash to the chunk's hash are damaged. Bytes that do, and are not as many
 /// as the item says, show that the item is wrong.
 private func checkStoredChunk(_ item: ChunkRef, _ bytes: UnsafeRawBufferPointer) throws {
-    guard Hash.of(bytes) == item.hash else {
+    guard Hash.of(item.alg, bytes) == item.hash else {
         throw damaged("a stored chunk", item.hash)
     }
     guard bytes.count == Int(item.length) else {

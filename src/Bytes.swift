@@ -21,6 +21,12 @@ extension Array where Element == UInt8 {
     mutating func append(_ hash: Hash) {
         hash.withUnsafeBytes { append(contentsOf: $0) }
     }
+
+    @inline(__always)
+    mutating func appendTagged(_ hash: Hash) {
+        append(hash.alg.code)
+        append(hash)
+    }
 }
 
 /// Reads numbers and bytes off the front of a run of bytes, strictly: a read
@@ -99,9 +105,23 @@ struct ByteReader {
         return bytes.withUnsafeBytes { UInt64(bigEndian: $0.loadUnaligned(fromByteOffset: at, as: UInt64.self)) }
     }
 
-    mutating func hash() throws -> Hash {
-        let at = try need(32)
-        return bytes.withUnsafeBytes { Hash(rawBytes: UnsafeRawBufferPointer(rebasing: $0[at..<(at + 32)])) }
+    mutating func alg() throws -> HashAlg {
+        let code = try u8()
+        guard let alg = HashAlg(code: code) else {
+            throw invalid("an unknown hash algorithm")
+        }
+        return alg
+    }
+
+    mutating func hash(_ alg: HashAlg) throws -> Hash {
+        let len = alg.digestLen
+        let at = try need(len)
+        return bytes.withUnsafeBytes { Hash(alg: alg, rawBytes: UnsafeRawBufferPointer(rebasing: $0[at..<(at + len)])) }
+    }
+
+    mutating func taggedHash() throws -> Hash {
+        let alg = try alg()
+        return try hash(alg)
     }
 
     /// Everything must have been read.

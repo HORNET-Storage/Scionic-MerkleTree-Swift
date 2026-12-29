@@ -72,7 +72,7 @@ private func prose(_ text: String) -> String {
 final class ReadmeTests: XCTestCase {
     func testTheReadmeNamesThisVersion() throws {
         // The three libraries carry one version number.
-        XCTAssertEqual(Scionic.version, "2.5.6")
+        XCTAssertEqual(Scionic.version, "3.0.0")
         let text = try packageText("README.md")
         for want in [
             "version-\(Scionic.version)-",

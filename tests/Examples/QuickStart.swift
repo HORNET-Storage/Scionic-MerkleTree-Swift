@@ -40,7 +40,7 @@ final class QuickStartExample: XCTestCase {
 
         // The root is the one that the Go and Rust libraries give the same folder.
         XCTAssertEqual(printed, [
-            "bafkreifxao4std4w2b2cmzl6boesplar2mlntpqdwx43ujnvijef7hbbsy",
+            "bafkreihv7xtty7j5gknfdi3ggwfjgzukcxjw2f2gbjss5bknyqsogdd6nq",
             "2 files, 3145743 bytes",
             "config.json holds 15 bytes",
         ])

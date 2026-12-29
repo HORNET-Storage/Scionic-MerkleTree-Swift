@@ -11,8 +11,8 @@ final class SpeedTests: XCTestCase {
         let temp = try TempDir("speed")
         try writeFile(temp.join("notes.md"), Array("# Notes\n".utf8))
         let sized: [(megabytes: Int, printed: [String])] = [
-            (8, [" 5 chunks\n", "root bafkreihlmar6at4go4edps64trfo7nmddh6i3lyd6ibuhiqwjvxohnorqu (74)\n"]),
-            (0, [" 0 chunks\n", "root bafkreihfnyssmxyxarhaixuy77kzg4u6dkyc55az74s5npkmsb3xdh6ryu (00)\n"]),
+            (8, [" 5 chunks\n", "root bafkreibcknnc6ar4ye2mepsav4t7myrjvmp3rzfls27jakebyresnkdgpa (74)\n"]),
+            (0, [" 0 chunks\n", "root bafkreihp6jc774ajjxdmvdogbfn527fuhyl7mup4tklxf77xgqwh2oz2bm (00)\n"]),
         ]
         for (megabytes, printed) in sized {
             var out = ""

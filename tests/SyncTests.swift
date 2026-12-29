@@ -39,7 +39,7 @@ final class SyncTests: XCTestCase {
                 XCTAssertEqual(asked, root)
             case let .folder(folder):
                 XCTAssertTrue(known.contains(folder))
-                let list = try FolderList(decoding: XCTUnwrap(dest.get(.folderList, folder)))
+                let list = try FolderList(decoding: XCTUnwrap(dest.get(.folderList, folder)), alg: .sha256)
                 known.append(contentsOf: list.entries.map(\.hash))
             case let .file(file):
                 XCTAssertTrue(known.contains(file))
@@ -62,7 +62,7 @@ final class SyncTests: XCTestCase {
         try fetch(MemoryStore(), root, from: peer)
         let model = try targetAt(source, root, "weights/model.bin")
         // The file has 63 chunks, and two names. All of its chunks are asked for
-        // once, in one request of 45 bytes.
+        // once, in one request of 46 bytes (tag + alg + 32-byte hash + start + count).
         let forModel = try peer.wire.requests.filter { request in
             if case let .chunks(file, _, _) = try Request(decoding: request) {
                 return file == model.hash
@@ -70,7 +70,7 @@ final class SyncTests: XCTestCase {
             return false
         }
         XCTAssertEqual(forModel.count, 1)
-        XCTAssertEqual(forModel.first?.count, 45)
+        XCTAssertEqual(forModel.first?.count, 46)
         XCTAssertEqual(try Request(decoding: forModel[0]), .chunks(file: model.hash, start: 0, count: 63))
     }
 
@@ -284,7 +284,7 @@ final class SyncTests: XCTestCase {
         other[0] ^= 1
         assertFails(try importBundle(MemoryStore(), root, from: BytesSource(other)))
         // A bundle of one tree is not taken for another.
-        let wrong = Root.of(record: bytes("another tree"))
+        let wrong = Root.of(alg: .sha256, record: bytes("another tree"))
         assertFails(try importBundle(MemoryStore(), wrong, from: BytesSource(bundle.bytes)), "hashMismatch")
     }
 
@@ -292,7 +292,7 @@ final class SyncTests: XCTestCase {
         let (_, source, root) = try sampleTree("sync-refusals")
         let model = try targetAt(source, root, "weights/model.bin")
         let weights = try targetAt(source, root, "weights")
-        let unknown = Hash.of(bytes("nobody holds this"))
+        let unknown = Hash.sha256(bytes("nobody holds this"))
         let responder = Responder(source)
         func answer(_ request: Request) throws -> [[UInt8]] {
             var frames: [[UInt8]] = []
@@ -357,5 +357,48 @@ final class SyncTests: XCTestCase {
         }
         XCTAssertEqual(count, 0)
         XCTAssertEqual(weights.kind, .folder)
+    }
+
+    func testASHA3_512TreeSyncsRemotesAndBundlesEndToEnd() throws {
+        let (_, source, root) = try sampleTree("sync-sha3", hash: .sha3_512)
+        XCTAssertEqual(root.alg, .sha3_512)
+
+        // Whole-tree fetch over TestPeer.
+        let dest = MemoryStore()
+        let peer = TestPeer(source)
+        let summary = try fetch(dest, root, from: peer)
+        XCTAssertEqual(summary, try verify(dest, root, options: VerifyOptions(rechunk: true)))
+        XCTAssertEqual(try contents(dest), try contents(source))
+
+        // SHA3-512 chunks request is 78 bytes (tag + alg + 64-byte hash + start + count).
+        let model = try targetAt(source, root, "weights/model.bin")
+        let forModel = try peer.wire.requests.filter { request in
+            if case let .chunks(file, _, _) = try Request(decoding: request) {
+                return file == model.hash
+            }
+            return false
+        }
+        XCTAssertEqual(forModel.count, 1)
+        XCTAssertEqual(forModel.first?.count, 78)
+
+        // Remote lookup, byte-range read, entries listing, and have map.
+        let remote = try Remote(peer: TestPeer(source), root: root)
+        XCTAssertEqual(try remote.lookup("weights/model.bin")?.target, model)
+        XCTAssertNil(try remote.lookup("weights/absent"))
+        let out = BytesSink()
+        try remote.read(model, offset: 100, length: 333, to: out)
+        XCTAssertEqual(out.bytes, Array(corpusBytes("model", 1_000)[100..<433]))
+        XCTAssertEqual(try remote.have(model).held, 63)
+        let weights = try targetAt(source, root, "weights")
+        XCTAssertEqual(try remote.entries(weights, start: 0, count: 10).total, 3)
+
+        // Bundle export & import.
+        let bundle = BytesSink()
+        try exportBundle(source, root, to: bundle)
+        XCTAssertEqual(Array(bundle.bytes.prefix(8)), Scionic.bundleMagic)
+        let imported = MemoryStore()
+        let importedSummary = try importBundle(imported, root, from: BytesSource(bundle.bytes))
+        XCTAssertEqual(importedSummary, summary)
+        XCTAssertEqual(try contents(imported), try contents(source))
     }
 }

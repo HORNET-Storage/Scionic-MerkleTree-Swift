@@ -304,7 +304,7 @@ private func damage(_ frame: inout [UInt8]) {
 private func badPeer(_ store: MemoryStore, bad: Hash?, overlongAt: UInt64? = nil) -> TestPeer {
     TestPeer(store) { request, honest in
         var answer = honest
-        for index in answer.indices where answer[index].first == FrameTag.chunk && Hash.of(answer[index].dropFirst()) == bad {
+        for index in answer.indices where answer[index].first == FrameTag.chunk && Hash.sha256(answer[index].dropFirst()) == bad {
             damage(&answer[index])
         }
         if case let .chunks(_, start, _)? = try? Request(decoding: request), start == overlongAt {
@@ -436,7 +436,7 @@ final class ThreadsTests: XCTestCase {
 
     func testAChunkThatCannotBeKeptStopsTheFileWhoeverWasKeepingIt() throws {
         let data = corpusBytes("threads-refused", 100_000)
-        let refused = try ChunkRef.of(Array(data[64_000..<64_016])).hash
+        let refused = try ChunkRef.of(.sha256, Array(data[64_000..<64_016])).hash
         for threads in [1, 8] {
             let store = Refusing(refused)
             let builder = Builder(store: store, chunking: smallChunks(), threads: threads)
@@ -455,7 +455,7 @@ final class ThreadsTests: XCTestCase {
         for number in 0..<64 {
             try writeFile(folder + "/file-\(padded(number, 2))", corpusBytes("failure-\(number)", 64))
         }
-        let refused = try ChunkRef.of(Array(corpusBytes("failure-40", 64).prefix(16))).hash
+        let refused = try ChunkRef.of(.sha256, Array(corpusBytes("failure-40", 64).prefix(16))).hash
         for workers in [1, 2, 8] {
             var options = smallOptions()
             options.workers = workers
@@ -552,9 +552,9 @@ final class ThreadsTests: XCTestCase {
             if number % 3 == 0 {
                 lacking += 1
             } else if number == 500 {
-                try store.inner.put(.chunk, Hash.of(chunk), Array(chunk.dropFirst()))
+                try store.inner.put(.chunk, Hash.sha256(chunk), Array(chunk.dropFirst()))
             } else {
-                try store.inner.put(.chunk, Hash.of(chunk), chunk)
+                try store.inner.put(.chunk, Hash.sha256(chunk), chunk)
             }
         }
         let intake = try Intake(store: store, root: root)
@@ -567,8 +567,8 @@ final class ThreadsTests: XCTestCase {
     func testTheFailureToldOfALongListIsThatOfItsFirstChunkThatFails() throws {
         let (source, root, chunks) = try manyChunks(13)
         let store = Slow(try listsOf(source), unsure: [
-            Hash.of(chunks[900]): "the second chunk it cannot tell of",
-            Hash.of(chunks[100]): "the first chunk it cannot tell of",
+            Hash.sha256(chunks[900]): "the second chunk it cannot tell of",
+            Hash.sha256(chunks[100]): "the first chunk it cannot tell of",
         ])
         if case let .invariant(detail)? = assertFails(try Intake(store: store, root: root), "invariant") {
             XCTAssertEqual(detail, "the first chunk it cannot tell of")
@@ -602,7 +602,7 @@ final class ThreadsTests: XCTestCase {
             }
         }
         for place in places[..<2] {
-            XCTAssertTrue(try store.has(.chunk, Hash.of(frames[place].dropFirst())))
+            XCTAssertTrue(try store.has(.chunk, Hash.sha256(frames[place].dropFirst())))
         }
         // The tree is made whole from what is held.
         try importBundle(store, root, from: BytesSource(bundleOf(frames)))
@@ -633,7 +633,7 @@ final class ThreadsTests: XCTestCase {
     func testAChunkThatAStoreCannotKeepIsWantedStill() throws {
         let (source, root, frames) = try longTree("threads-refused-once")
         let places = chunkPlaces(frames)
-        let refused = Hash.of(frames[places[1]].dropFirst())
+        let refused = Hash.sha256(frames[places[1]].dropFirst())
         func notYet<T>(_ body: @autoclosure () throws -> T, _ what: String) {
             if case let .invariant(detail)? = assertFails(try body(), "invariant", what) {
                 XCTAssertEqual(detail, "this store will not keep that chunk yet", what)
@@ -680,11 +680,11 @@ final class ThreadsTests: XCTestCase {
         let places = chunkPlaces(frames)
         // A bundle holds a file's chunks in the order of the file's list.
         let items = try fileOf(source, recordOf(source, root).top).items
-        XCTAssertEqual(places.map { Hash.of(frames[$0].dropFirst()) }, items.map(\.hash))
+        XCTAssertEqual(places.map { Hash.sha256(frames[$0].dropFirst()) }, items.map(\.hash))
         // The chunks are read and checked ahead, several at once, and written in
         // order: what comes out is the bundle up to the bad chunk.
         for bad in [places[0], places[2], places[places.count - 1]] {
-            let hash = Hash.of(frames[bad].dropFirst())
+            let hash = Hash.sha256(frames[bad].dropFirst())
             let before = bundleOf(Array(frames[..<bad]))
 
             let damaged = try damagedCopy(source, hash)
@@ -726,7 +726,7 @@ final class ThreadsTests: XCTestCase {
 
     func testALongFileThatCannotBeReadOrKeptWholeHasNoList() throws {
         let data = longBytes(11, 48 << 20)
-        let refused = try ChunkRef.of(Array(Chunking.fastCDCv1.cut(data)[2])).hash
+        let refused = try ChunkRef.of(.sha256, Array(Chunking.fastCDCv1.cut(data)[2])).hash
         for threads in [1, 3] {
             // The reader fails in the second window, while the first is kept.
             let store = MemoryStore()
@@ -782,7 +782,7 @@ final class ThreadsTests: XCTestCase {
         // In the first batch, which is taken in while the second comes; in the
         // second; and the last chunk, in the last batch.
         for bad in [100, 2_000, places.count - 1] {
-            let hash = Hash.of(frames[places[bad]].dropFirst())
+            let hash = Hash.sha256(frames[places[bad]].dropFirst())
             var forged = frames
             damage(&forged[places[bad]])
             let imported = MemoryStore()
@@ -798,7 +798,7 @@ final class ThreadsTests: XCTestCase {
                     }
                 }
                 for place in places[..<bad] {
-                    XCTAssertTrue(try store.has(.chunk, Hash.of(frames[place].dropFirst())), "chunk \(bad)")
+                    XCTAssertTrue(try store.has(.chunk, Hash.sha256(frames[place].dropFirst())), "chunk \(bad)")
                 }
                 XCTAssertFalse(try store.has(.chunk, hash), "chunk \(bad)")
             }
@@ -810,7 +810,7 @@ final class ThreadsTests: XCTestCase {
         let places = chunkPlaces(frames)
         // Chunk 100 is in the first batch, which is taken in while the second
         // comes, and the failure comes in the second, at chunk 1,500.
-        let bad = Hash.of(frames[places[100]].dropFirst())
+        let bad = Hash.sha256(frames[places[100]].dropFirst())
         var forged = frames
         damage(&forged[places[100]])
         let failsAt = bundleOf(Array(frames[..<places[1_500]])).count
@@ -841,7 +841,7 @@ final class ThreadsTests: XCTestCase {
         let notHeld = refusedFrame(.notHeld)
         // The third chunk is not held: the answer is the two before it and a
         // refusal, and nothing after.
-        let third = Hash.of(chunks[2].dropFirst())
+        let third = Hash.sha256(chunks[2].dropFirst())
         let missing = try damagedCopy(source, third)
         try missing.remove(.chunk, third)
         // The third chunk is held with another length than its list gives: it
@@ -875,7 +875,7 @@ final class ThreadsTests: XCTestCase {
         // In each batch a long frame comes after short ones, at another place
         // each time. Memory that each place kept for the longest frame it held
         // would come to all of them: 128 MiB.
-        let intake = try Intake(store: MemoryStore(), root: Root.of(record: bytes("no such tree")))
+        let intake = try Intake(store: MemoryStore(), root: Root.of(alg: .sha256, record: bytes("no such tree")))
         let long = [UInt8](repeating: FrameTag.chunk, count: (1 << 20) + 1)
         let short: [UInt8] = [FrameTag.chunk, 1]
         let places = 128
@@ -939,7 +939,7 @@ final class ThreadsTests: XCTestCase {
         // something else, and is likely to be handed out again.
         let store = MemoryStore()
         let chunk = [UInt8](repeating: 7, count: 100)
-        let item = try ChunkRef.of(chunk)
+        let item = try ChunkRef.of(.sha256, chunk)
         try store.put(.chunk, item.hash, chunk)
         let lying = ReadingInto(store, unwritten: item.hash)
         let before = UnsafeMutableRawBufferPointer.allocate(byteCount: chunk.count + 1, alignment: 1)
@@ -956,9 +956,9 @@ final class ThreadsTests: XCTestCase {
         // would come to all of them.
         let store = MemoryStore()
         let longBytes = [UInt8](repeating: 7, count: 1 << 20)
-        let long = try ChunkRef.of(longBytes)
+        let long = try ChunkRef.of(.sha256, longBytes)
         try store.put(.chunk, long.hash, longBytes)
-        let short = try ChunkRef.of(bytes("s"))
+        let short = try ChunkRef.of(.sha256, bytes("s"))
         try store.put(.chunk, short.hash, bytes("s"))
         let ahead = ChunksAhead(threads: 4)
         for place in 0..<64 {
@@ -980,19 +980,19 @@ final class ThreadsTests: XCTestCase {
         // By default, a thing is read into memory as long as it is, and only its
         // length is told for memory of another length.
         let store = MemoryStore()
-        try store.put(.chunk, Hash.of(bytes("held")), bytes("held"))
+        try store.put(.chunk, Hash.sha256(bytes("held")), bytes("held"))
         var into = bytes("....")
-        XCTAssertEqual(try into.withUnsafeMutableBytes { try store.readInto(.chunk, Hash.of(bytes("held")), $0) }, 4)
+        XCTAssertEqual(try into.withUnsafeMutableBytes { try store.readInto(.chunk, Hash.sha256(bytes("held")), $0) }, 4)
         XCTAssertEqual(into, bytes("held"))
         var longer = bytes(".....")
-        XCTAssertEqual(try longer.withUnsafeMutableBytes { try store.readInto(.chunk, Hash.of(bytes("held")), $0) }, 4)
+        XCTAssertEqual(try longer.withUnsafeMutableBytes { try store.readInto(.chunk, Hash.sha256(bytes("held")), $0) }, 4)
         XCTAssertEqual(longer, bytes("....."))
-        XCTAssertNil(try into.withUnsafeMutableBytes { try store.readInto(.chunk, Hash.of(bytes("not held")), $0) })
+        XCTAssertNil(try into.withUnsafeMutableBytes { try store.readInto(.chunk, Hash.sha256(bytes("not held")), $0) })
 
         let (source, root, frames) = try longTree("threads-read-into")
         let places = chunkPlaces(frames)
         let file = try recordOf(source, root).top
-        let bad = Hash.of(frames[places[2]].dropFirst())
+        let bad = Hash.sha256(frames[places[2]].dropFirst())
         let before = bundleOf(Array(frames[..<places[2]]))
 
         // A sound store is read through its own way, and gives what the store in

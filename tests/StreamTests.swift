@@ -101,19 +101,21 @@ final class StreamTests: XCTestCase {
         XCTAssertEqual(try contents(dest), try contents(source))
 
         // 1 record, 1 folder, 150 lists and 150 requests for chunks.
+        // A list/record/folder request is 34 bytes (+ 4 length = 38); a chunks
+        // request is 46 bytes (+ 4 length = 50).
         let flights = sent.sizes
-        XCTAssertEqual(flights.reduce(0, +), (33 + 4) * 152 + (45 + 4) * 150)
+        XCTAssertEqual(flights.reduce(0, +), (34 + 4) * 152 + (46 + 4) * 150)
         XCTAssertTrue(flights.allSatisfy { $0 <= Scionic.requestsAheadBytes }, "\(flights)")
-        // 64 requests for lists take 2,368 bytes, so a round goes out in two
-        // flights, and the first holds as many requests as fit.
-        XCTAssertTrue(flights.contains(55 * 37), "\(flights)")
+        // 64 requests for lists take 2,432 bytes, so a round goes out in two
+        // flights, and the first holds as many requests as fit (53 * 38 = 2,014).
+        XCTAssertTrue(flights.contains(53 * 38), "\(flights)")
         XCTAssertLessThan(flights.count, 30, "\(flights)")
     }
 
     func testAnAnswerIsItsFramesAndThenALengthOfZero() throws {
         let (_, source, root) = try sampleTree("stream-bytes")
         let record = try recordOf(source, root).encode()
-        let unknown = Root.of(record: bytes("nobody holds this"))
+        let unknown = Root.of(alg: .sha256, record: bytes("nobody holds this"))
         /// Serves requests that are all there already, and gives what was answered.
         func served(_ requests: [UInt8]) -> (result: Result<Void, any Error>, answers: [UInt8]) {
             let answers = BytesSink()
@@ -234,13 +236,13 @@ final class StreamTests: XCTestCase {
             XCTAssertEqual(try contents(dest), try contents(source), "\(ahead) bytes ahead")
             return sent.sizes.max() ?? 0
         }
-        // A request for a list takes 37 bytes, and one for chunks 49.
-        XCTAssertEqual(try longestFlight(0), 49, "with nothing sent ahead")
-        XCTAssertEqual(try longestFlight(-1), 49, "with less than nothing sent ahead")
+        // A request for a list takes 38 bytes, and one for chunks 50.
+        XCTAssertEqual(try longestFlight(0), 50, "with nothing sent ahead")
+        XCTAssertEqual(try longestFlight(-1), 50, "with less than nothing sent ahead")
         let hundred = try longestFlight(100)
-        XCTAssertTrue((74...100).contains(hundred), "with 100 bytes sent ahead, \(hundred) went out at once")
+        XCTAssertTrue((76...100).contains(hundred), "with 100 bytes sent ahead, \(hundred) went out at once")
         let all = try longestFlight(1 << 30)
-        XCTAssertTrue(((Scionic.requestsAheadBytes - 49)...Scionic.requestsAheadBytes).contains(all), "\(all)")
+        XCTAssertTrue(((Scionic.requestsAheadBytes - 50)...Scionic.requestsAheadBytes).contains(all), "\(all)")
     }
 
     func testARequestThatNoAnswererTakesIsNotSent() throws {
@@ -283,5 +285,32 @@ final class StreamTests: XCTestCase {
         if case let .stream(_, failure)? = assertFails(try exportBundle(source, root, to: Unflushable()), "stream") {
             XCTAssertTrue(failure is Unflushable.Broken, "\(failure)")
         }
+    }
+
+    func testASHA3_512TreeIsFetchedAndReadOverAConnection() throws {
+        let (_, source, root) = try sampleTree("stream-sha3", hash: .sha3_512)
+        let dest = MemoryStore()
+        let (summary, _, served) = connected(source, toServer: Scionic.requestsAheadBytes, toClient: 17) { peer in
+            try fetch(dest, root, from: peer)
+        }
+        XCTAssertNil(served)
+        XCTAssertEqual(try summary.get(), try verify(dest, root))
+        XCTAssertEqual(try contents(dest), try contents(source))
+
+        let content = corpusBytes("model", 1_000)
+        let (asked, _, servedRemote) = connected(source, toServer: Scionic.requestsAheadBytes, toClient: 17) { peer in
+            let remote = try Remote(peer: peer, root: root)
+            XCTAssertEqual(remote.record.alg, .sha3_512)
+            let model = try XCTUnwrap(remote.lookup("weights/model.bin"))
+            XCTAssertEqual(model.alg, .sha3_512)
+            let out = BytesSink()
+            try remote.read(model.target, offset: 100, length: 333, to: out)
+            XCTAssertEqual(out.bytes, Array(content[100..<433]))
+            XCTAssertEqual(try remote.have(model.target).held, 63)
+            let weights = try XCTUnwrap(remote.lookup("weights"))
+            XCTAssertEqual(try remote.entries(weights.target, start: 0, count: 10).total, 3)
+        }
+        try asked.get()
+        XCTAssertNil(servedRemote)
     }
 }

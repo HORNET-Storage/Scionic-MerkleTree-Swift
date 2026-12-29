@@ -122,10 +122,11 @@ public enum ScionicError: Error, Sendable, CustomStringConvertible {
     }
 }
 
-/// Text as it is shown inside an error: in quotes, and no longer than 80
-/// characters, so that an error never carries a whole input.
+/// Text as it is shown inside an error: in quotes, and no longer than 120
+/// characters, so that an error never carries a whole input while still showing
+/// a full SHA3-512 CID.
 func quoted(_ text: String) -> String {
-    "\"" + String(text.prefix(80)) + "\""
+    "\"" + String(text.prefix(120)) + "\""
 }
 
 func invalid(_ detail: String) -> ScionicError {

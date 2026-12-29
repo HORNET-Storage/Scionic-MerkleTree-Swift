@@ -27,7 +27,7 @@ final class FastCDCTests: XCTestCase {
 
     func testGearTableMatchesSeedDerivation() {
         for index in 0..<256 {
-            let digest = Hash.of(bytes(FastCDC.gearSeedPrefix) + [UInt8(index)]).bytes
+            let digest = Hash.sha256(bytes(FastCDC.gearSeedPrefix) + [UInt8(index)]).bytes
             let expected = digest[0..<8].reduce(UInt64(0)) { $0 << 8 | UInt64($1) }
             XCTAssertEqual(fastCDCGear[index], expected, "G[\(index)] drifted from the fastcdc-v1 seed derivation")
         }
@@ -254,9 +254,9 @@ final class FastCDCTests: XCTestCase {
         let base = corpusBytes("scionic-fastcdc-v1:test:reuse", 32 << 20)
         let payload = corpusBytes("scionic-fastcdc-v1:test:reuse-payload", 4096)
         let edited = Array(base[..<(16 << 20)]) + payload + Array(base[(16 << 20)...])
-        let known = Set(Chunking.fastCDCv1.cut(base).map { Hash.of($0) })
+        let known = Set(Chunking.fastCDCv1.cut(base).map { Hash.sha256($0) })
         let editedChunks = Chunking.fastCDCv1.cut(edited)
-        let fresh = editedChunks.filter { !known.contains(Hash.of($0)) }.count
+        let fresh = editedChunks.filter { !known.contains(Hash.sha256($0)) }.count
         XCTAssertGreaterThanOrEqual(fresh, 1, "an insert makes at least one new chunk")
         XCTAssertLessThanOrEqual(fresh, 3, "a 4 KiB insert made \(fresh) of \(editedChunks.count) chunks new")
     }

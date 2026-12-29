@@ -65,11 +65,11 @@ final class BuildTests: XCTestCase {
         let (topHash, topSize) = Oracle.folderHash(tree)
         XCTAssertEqual([aSize, bSize, subSize, topSize], [5, 40, 40, 45])
         let listBytes = UInt64(36 + 3 * 36 + Oracle.folderListBytes(sub).count + Oracle.folderListBytes(tree).count)
-        let record = Oracle.recordBytes(2, 45, topHash, (4, 45, listBytes), Oracle.chunkingTag("fixed-16"))
+        let record = Oracle.recordBytes(.sha256, 2, 45, topHash, (4, 45, listBytes), Oracle.chunkingTag("fixed-16"))
 
         XCTAssertEqual(root.hash.bytes, Oracle.sha(record))
         func kept(_ kind: Stored, _ hash: [UInt8]) throws -> [UInt8]? {
-            try store.get(kind, Hash(bytes: hash))
+            try store.get(kind, Hash(.sha256, bytes: hash))
         }
         XCTAssertEqual(try kept(.record, root.hash.bytes), record)
         XCTAssertEqual(try kept(.folderList, topHash), Oracle.folderListBytes(tree))
@@ -78,8 +78,50 @@ final class BuildTests: XCTestCase {
         XCTAssertEqual(try kept(.fileList, emptyHash), [])
         XCTAssertEqual(try kept(.chunk, bItems[2].hash), Array(b[32...]))
         // A chunk's hash is the plain SHA-256 of its bytes.
-        XCTAssertEqual(Hash.of(a).hex, "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
+        XCTAssertEqual(Hash.sha256(a).hex, "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
         XCTAssertEqual(try kept(.chunk, aItems[0].hash), a)
+    }
+
+    func testSHA3_512BuildMatchesOracleAndDeduplicates() throws {
+        let temp = try TempDir("oracle-sha3")
+        let top = temp.join("tree")
+        let a = bytes("hello")
+        let b = corpusBytes("b", 40)
+        try writeFile(top + "/a.txt", a)
+        try writeFile(top + "/sub/b.bin", b)
+        try writeFile(top + "/sub/empty", [])
+        let store = MemoryStore()
+        let root = try build(store, path: top, options: smallOptions(hash: .sha3_512))
+        XCTAssertEqual(root.alg, .sha3_512)
+        XCTAssertTrue(root.text.hasPrefix("bafkriq"), root.text)
+        XCTAssertEqual(root.text.utf8.count, 110)
+
+        let aItems = [Oracle.Item.of(.sha3_512, a)]
+        let bItems = stride(from: 0, to: b.count, by: 16).map { Oracle.Item.of(.sha3_512, Array(b[$0..<min($0 + 16, b.count)])) }
+        let (aHash, aSize) = Oracle.fileHash(.sha3_512, aItems)
+        let (bHash, bSize) = Oracle.fileHash(.sha3_512, bItems)
+        let (emptyHash, _) = Oracle.fileHash(.sha3_512, [])
+        let sub = [Oracle.Entry.file("b.bin", bHash, bSize), Oracle.Entry.file("empty", emptyHash, 0)]
+        let (subHash, subSize) = Oracle.folderHash(.sha3_512, sub)
+        let tree = [Oracle.Entry.file("a.txt", aHash, aSize), Oracle.Entry.folder("sub", subHash, subSize)]
+        let (topHash, topSize) = Oracle.folderHash(.sha3_512, tree)
+        XCTAssertEqual([aSize, bSize, subSize, topSize], [5, 40, 40, 45])
+        let listBytes = UInt64(68 + 3 * 68 + Oracle.folderListBytes(sub).count + Oracle.folderListBytes(tree).count)
+        let record = Oracle.recordBytes(.sha3_512, 2, 45, topHash, (4, 45, listBytes), Oracle.chunkingTag("fixed-16"))
+
+        XCTAssertEqual(root.hash.bytes, Oracle.digest(.sha3_512, record))
+        XCTAssertEqual(try store.get(.record, root.hash), record)
+        XCTAssertEqual(try store.get(.folderList, Hash(.sha3_512, bytes: topHash)), Oracle.folderListBytes(tree))
+        XCTAssertEqual(try store.get(.fileList, Hash(.sha3_512, bytes: bHash)), Oracle.fileListBytes(bItems))
+        XCTAssertEqual(try store.get(.chunk, Hash(.sha3_512, bytes: aItems[0].hash)), a)
+        _ = try verify(store, root, options: VerifyOptions(rechunk: true))
+
+        // Multi-worker determinism for SHA3-512.
+        for workers in [1, 4] {
+            var opts = smallOptions(hash: .sha3_512)
+            opts.workers = workers
+            XCTAssertEqual(try build(MemoryStore(), path: top, options: opts), root)
+        }
     }
 
     func testIdenticalThingsAreStoredOnce() throws {
@@ -320,7 +362,7 @@ final class BuildTests: XCTestCase {
         let root = try build(store, path: folder, options: options)
         XCTAssertNil(try lookup(store, root, path: "link.txt"))
         XCTAssertNotNil(try lookup(store, root, path: "inside.txt"))
-        XCTAssertFalse(try store.has(.chunk, Hash.of(bytes("not part of the folder"))))
+        XCTAssertFalse(try store.has(.chunk, Hash.sha256(bytes("not part of the folder"))))
     }
 
     #if os(Windows)

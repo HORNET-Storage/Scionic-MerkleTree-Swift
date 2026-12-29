@@ -67,12 +67,12 @@ func sha256(_ bytes: UnsafeRawBufferPointer) -> Hash {
     guard status == 0 else {
         fatalError("Windows could not hash with SHA-256: CNG gave \(status)")
     }
-    return withUnsafeBytes(of: &digest) { Hash(rawBytes: $0) }
+    return withUnsafeBytes(of: &digest) { Hash(alg: .sha256, rawBytes: $0) }
     #else
     // CryptoKit and swift-crypto both take a buffer through `update`.
     var hasher = SHA256()
     hasher.update(bufferPointer: bytes)
-    return hasher.finalize().withUnsafeBytes { Hash(rawBytes: $0) }
+    return hasher.finalize().withUnsafeBytes { Hash(alg: .sha256, rawBytes: $0) }
     #endif
 }
 

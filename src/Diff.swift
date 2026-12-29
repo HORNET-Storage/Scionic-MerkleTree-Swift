@@ -52,6 +52,9 @@ public func diff(_ store: any Store, old: Root, new: Root, most: Int = Scionic.d
 /// `most`: every pair of folders it looks into holds a change, so the work is
 /// held by the same number.
 private func findChanges(_ store: any Store, _ old: Root, _ new: Root, _ most: Int) throws -> [Change] {
+    guard old.alg == new.alg else {
+        throw invalid("trees built with different hash algorithms cannot be compared")
+    }
     let oldTop = try recordOf(store, old).top
     let newTop = try recordOf(store, new).top
     if oldTop == newTop {

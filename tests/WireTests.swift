@@ -1,8 +1,8 @@
 import XCTest
 @testable import ScionicMerkleTree
 
-private func everyRequest() -> [Request] {
-    let hash = Hash.of(bytes("x"))
+private func everyRequest(_ alg: HashAlg) -> [Request] {
+    let hash = Hash.of(alg, bytes("x"))
     return [
         .record(Root(hash: hash)),
         .folder(hash),
@@ -19,47 +19,64 @@ private func everyRequest() -> [Request] {
 
 final class WireTests: XCTestCase {
     func testEveryRequestReadsBackAndIsReadInOneWayOnly() throws {
-        for request in everyRequest() {
-            let encoded = request.encode()
-            XCTAssertEqual(try Request(decoding: encoded), request)
-            for cut in 0..<encoded.count {
-                XCTAssertThrowsError(try Request(decoding: Array(encoded[..<cut])), "\(request) cut at \(cut)")
+        for alg in HashAlg.allCases {
+            for request in everyRequest(alg) {
+                let encoded = request.encode()
+                XCTAssertEqual(try Request(decoding: encoded), request)
+                for cut in 0..<encoded.count {
+                    XCTAssertThrowsError(try Request(decoding: Array(encoded[..<cut])), "\(alg) \(request) cut at \(cut)")
+                }
+                XCTAssertThrowsError(try Request(decoding: encoded + [0]))
             }
-            XCTAssertThrowsError(try Request(decoding: encoded + [0]))
+            var tags: [UInt8] = []
+            for request in everyRequest(alg) where tags.last != request.encode()[0] {
+                tags.append(request.encode()[0])
+            }
+            XCTAssertEqual(tags, Array(0x30...0x39))
+            // "Chunks 100 to 200 of this file" is 14 + digestLen bytes (46 for SHA-256, 78 for SHA3-512).
+            XCTAssertEqual(everyRequest(alg)[7].encode().count, 14 + alg.digestLen)
         }
-        var tags: [UInt8] = []
-        for request in everyRequest() where tags.last != request.encode()[0] {
-            tags.append(request.encode()[0])
-        }
-        XCTAssertEqual(tags, Array(0x30...0x39))
-        // "Chunks 100 to 200 of this file" is 45 bytes, whatever the file.
-        XCTAssertEqual(everyRequest()[7].encode().count, 45)
+        // Longest valid request: folderName with SHA3-512 + 255-byte name = 323 bytes.
+        let longest = Request.folderName(folder: Hash.sha3_512(bytes("x")), name: String(repeating: "a", count: 255))
+        XCTAssertEqual(longest.encode().count, Scionic.maxRequestBytes)
+        XCTAssertEqual(Scionic.maxRequestBytes, 323)
+        XCTAssertEqual(try Request(decoding: longest.encode()), longest)
     }
 
     func testARequestForNothingOrForANameNoFolderHoldsIsRefused() throws {
-        let hash = Hash.of(bytes("x"))
-        func ranged(_ tag: UInt8, _ start: UInt64, _ count: UInt32) throws -> Request {
-            try Request(decoding: [tag] + hash.bytes + u64be(start) + u32be(count))
+        for alg in HashAlg.allCases {
+            let hash = Hash.of(alg, bytes("x"))
+            let tagged = [alg.rawValue] + hash.bytes
+            func ranged(_ tag: UInt8, _ start: UInt64, _ count: UInt32) throws -> Request {
+                try Request(decoding: [tag] + tagged + u64be(start) + u32be(count))
+            }
+            for tag: UInt8 in [0x32, 0x35, 0x37] {
+                XCTAssertNoThrow(try ranged(tag, 0, 1))
+                XCTAssertThrowsError(try ranged(tag, 0, 0))
+                XCTAssertThrowsError(try ranged(tag, Scionic.maxListItems, 1))
+            }
+            func named(_ name: [UInt8]) throws -> Request {
+                try Request(decoding: [0x33] + tagged + u16be(UInt16(name.count)) + name)
+            }
+            XCTAssertNoThrow(try named(bytes("a")))
+            for name: [UInt8] in [[], bytes("."), bytes(".."), bytes("a/b"), bytes("a") + [0], [0xFF]] {
+                XCTAssertThrowsError(try named(name), "\(alg) \(name)")
+            }
+            func stretch(_ offset: UInt64, _ length: UInt64) throws -> Request {
+                try Request(decoding: [0x36] + tagged + u64be(offset) + u64be(length))
+            }
+            XCTAssertNoThrow(try stretch(0, 1))
+            XCTAssertThrowsError(try stretch(0, 0))
+            XCTAssertThrowsError(try stretch(UInt64.max, 1))
+            XCTAssertThrowsError(try Request(decoding: [0x3A] + tagged))
         }
-        for tag: UInt8 in [0x32, 0x35, 0x37] {
-            XCTAssertNoThrow(try ranged(tag, 0, 1))
-            XCTAssertThrowsError(try ranged(tag, 0, 0))
-            XCTAssertThrowsError(try ranged(tag, Scionic.maxListItems, 1))
+        // Unknown hash algorithm codes are refused in requests.
+        let digest32 = Hash.sha256(bytes("x")).bytes
+        for badAlg: UInt8 in [0x00, 0x13, 0x16, 0x1e, 0xff] {
+            XCTAssertThrowsError(try Request(decoding: [0x30, badAlg] + digest32))
         }
-        func named(_ name: [UInt8]) throws -> Request {
-            try Request(decoding: [0x33] + hash.bytes + u16be(UInt16(name.count)) + name)
-        }
-        XCTAssertNoThrow(try named(bytes("a")))
-        for name: [UInt8] in [[], bytes("."), bytes(".."), bytes("a/b"), bytes("a") + [0], [0xFF]] {
-            XCTAssertThrowsError(try named(name), "\(name)")
-        }
-        func stretch(_ offset: UInt64, _ length: UInt64) throws -> Request {
-            try Request(decoding: [0x36] + hash.bytes + u64be(offset) + u64be(length))
-        }
-        XCTAssertNoThrow(try stretch(0, 1))
-        XCTAssertThrowsError(try stretch(0, 0))
-        XCTAssertThrowsError(try stretch(UInt64.max, 1))
-        XCTAssertThrowsError(try Request(decoding: [0x3A] + hash.bytes))
+        // SHA3-512 code with only 32 digest bytes is refused.
+        XCTAssertThrowsError(try Request(decoding: [0x30, HashAlg.sha3_512.rawValue] + digest32))
     }
 
     func testAMapOfHeldChunksHasOneBitAChunk() throws {
@@ -96,7 +113,7 @@ final class WireTests: XCTestCase {
         XCTAssertEqual(try Frame(decoding: refusedFrame(.outOfRange)), .refused(.outOfRange))
         let map = try HaveMap(count: 3)
         XCTAssertEqual(try Frame(decoding: haveFrame(map)), .have(map))
-        XCTAssertEqual(try Frame(decoding: [0x20, 1]), .record([0x20, 1][...]))
+        XCTAssertEqual(try Frame(decoding: [0x20, 0x12, 1]), .record([0x20, 0x12, 1][...]))
         let bad: [[UInt8]] = [[], [0x25], [0x27], [0x27, 0], [0x27, 3], [0x27, 1, 1], [0x28], [0x1F]]
         for frame in bad {
             XCTAssertThrowsError(try Frame(decoding: frame), "\(frame)")

@@ -51,8 +51,8 @@ func smallChunks() -> Chunking {
     try! Chunking.fixed(16)
 }
 
-func smallOptions() -> BuildOptions {
-    BuildOptions(chunking: smallChunks())
+func smallOptions(hash: HashAlg = .sha256) -> BuildOptions {
+    BuildOptions(chunking: smallChunks(), hash: hash)
 }
 
 /// A folder with files of several sizes, a folder inside a folder, an empty
@@ -71,10 +71,10 @@ func sampleFolder(_ parent: String, _ name: String) throws -> String {
 }
 
 /// Builds the sample folder into a new store with small chunks.
-func sampleTree(_ name: String) throws -> (temp: TempDir, store: MemoryStore, root: Root) {
+func sampleTree(_ name: String, hash: HashAlg = .sha256) throws -> (temp: TempDir, store: MemoryStore, root: Root) {
     let temp = try TempDir(name)
     let folder = try sampleFolder(temp.path, "sample")
     let store = MemoryStore()
-    let root = try build(store, path: folder, options: smallOptions())
+    let root = try build(store, path: folder, options: smallOptions(hash: hash))
     return (temp, store, root)
 }

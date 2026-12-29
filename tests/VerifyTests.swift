@@ -17,14 +17,14 @@ func kept(_ store: MemoryStore, _ kind: Stored, _ hash: Hash) throws -> [UInt8] 
 }
 
 /// Puts a file into a store by hand, with whatever chunks it is given.
-func fileByHand(_ store: MemoryStore, _ chunks: [[UInt8]]) throws -> Target {
+func fileByHand(_ store: MemoryStore, _ chunks: [[UInt8]], alg: HashAlg = .sha256) throws -> Target {
     var items: [ChunkRef] = []
     for chunk in chunks {
-        let item = try ChunkRef.of(chunk)
+        let item = try ChunkRef.of(alg, chunk)
         try store.put(.chunk, item.hash, chunk)
         items.append(item)
     }
-    let list = try FileList(items: items)
+    let list = try FileList(alg: alg, items: items)
     try store.put(.fileList, list.hash, list.encode())
     return list.target
 }
@@ -192,8 +192,8 @@ final class VerifyTests: XCTestCase {
         let store = MemoryStore()
         let whole = corpusBytes("whole", 16)
         let right = try fileByHand(store, [whole])
-        let item = try ChunkRef.of(whole)
-        let shorter = try FileList(items: [ChunkRef(hash: item.hash, length: 15)])
+        let item = try ChunkRef.of(.sha256, whole)
+        let shorter = try FileList(alg: .sha256, items: [ChunkRef(hash: item.hash, length: 15)])
         try store.put(.fileList, shorter.hash, shorter.encode())
 
         // The chunk is held with 16 bytes, so a list that gives it 15 is wrong on
@@ -211,7 +211,7 @@ final class VerifyTests: XCTestCase {
 
         // Without the chunk's bytes, two lists that disagree are still refused.
         let bare = MemoryStore()
-        for list in [shorter, try FileList(items: [item])] {
+        for list in [shorter, try FileList(alg: .sha256, items: [item])] {
             try bare.put(.fileList, list.hash, list.encode())
         }
         let builder = Builder(store: bare, chunking: smallChunks())
@@ -222,7 +222,7 @@ final class VerifyTests: XCTestCase {
     func testATreeIsCheckedByItsRootAndByNothingElse() throws {
         let (_, store, root) = try sampleTree("verify-root")
         // A root that the store has no record for.
-        let unknown = Root.of(record: bytes("nothing is kept under this"))
+        let unknown = Root.of(alg: .sha256, record: bytes("nothing is kept under this"))
         if case let .missing(what, _)? = assertFails(try verify(store, unknown), "missing") {
             XCTAssertEqual(what, "the record of")
         }
@@ -238,5 +238,23 @@ final class VerifyTests: XCTestCase {
         XCTAssertEqual(summary.folders, 3, "the top, `weights` and `shards`")
         XCTAssertEqual(summary.record.top.size, 2 * weights.size)
         XCTAssertEqual(try folderOf(store, top).count, 2)
+    }
+
+    func testSHA3_512TreeVerifiesAndFindsCorruptionAndMissingParts() throws {
+        let (_, store, root) = try sampleTree("verify-sha3", hash: .sha3_512)
+        _ = try verify(store, root, options: VerifyOptions(rechunk: true))
+        let model = try targetAt(store, root, "weights/model.bin")
+        let chunk = try fileOf(store, model).items[5]
+        let honest = try kept(store, .chunk, chunk.hash)
+        try swapIn(store, .chunk, chunk.hash, corpusBytes("other", 16))
+        if case let .corrupt(_, hash)? = assertFails(try verify(store, root), "corrupt") {
+            XCTAssertEqual(hash, chunk.hash)
+        }
+        try store.remove(.chunk, chunk.hash)
+        if case let .missing(_, hash)? = assertFails(try verify(store, root), "missing") {
+            XCTAssertEqual(hash, chunk.hash)
+        }
+        try store.put(.chunk, chunk.hash, honest)
+        _ = try verify(store, root)
     }
 }

@@ -45,7 +45,7 @@ final class RoundtripTests: XCTestCase {
         let temp = try TempDir("folder-store")
         let store = FolderStore(temp.path)
         let content = Array("a chunk".utf8)
-        let hash = Hash.of(content)
+        let hash = Hash.sha256(content)
         XCTAssertNil(try store.get(.chunk, hash))
         XCTAssertNil(try store.size(.chunk, hash))
         // Kept twice, it is kept once.

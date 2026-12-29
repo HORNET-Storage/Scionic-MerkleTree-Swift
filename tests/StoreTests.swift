@@ -28,7 +28,7 @@ private final class SizedStore: Store, @unchecked Sendable {
 final class StoreTests: XCTestCase {
     func testAStoreKeepsEachKindApartAndEachThingOnce() throws {
         let store = MemoryStore()
-        let hash = Hash.of(bytes("x"))
+        let hash = Hash.sha256(bytes("x"))
         try store.put(.chunk, hash, bytes("x"))
         try store.put(.chunk, hash, bytes("x"))
         XCTAssertEqual(store.count(.chunk), 1)
@@ -55,14 +55,14 @@ final class StoreTests: XCTestCase {
         XCTAssertGreaterThan(store.inner.count(.chunk), 100)
         XCTAssertEqual(store.reads.with { $0 }, 0)
         // And it is still asked rightly.
-        XCTAssertFalse(try store.has(.chunk, Hash.of(bytes("not there"))))
+        XCTAssertFalse(try store.has(.chunk, Hash.sha256(bytes("not there"))))
         XCTAssertTrue(try store.has(.fileList, first.hash))
         XCTAssertFalse(try store.has(.folderList, first.hash))
     }
 
     func testWhatIsReadFromAStoreIsCheckedBeforeItIsUsed() throws {
         let store = MemoryStore()
-        let item = try ChunkRef.of(bytes("right"))
+        let item = try ChunkRef.of(.sha256, bytes("right"))
         // How many times a chunk was handed on.
         var seen = 0
         // A store that holds other bytes under a chunk's hash.
@@ -94,8 +94,8 @@ final class StoreTests: XCTestCase {
         XCTAssertEqual(seen, 1)
 
         // A list kept under another list's hash.
-        let list = try FileList(items: [item])
-        let other = try FileList(items: [item, item])
+        let list = try FileList(alg: .sha256, items: [item])
+        let other = try FileList(alg: .sha256, items: [item, item])
         try store.put(.fileList, list.hash, other.encode())
         XCTAssertThrowsError(try loadFile(store, list.target)) { error in
             guard case ScionicError.corrupt = error else {
@@ -119,7 +119,7 @@ final class StoreTests: XCTestCase {
         XCTAssertThrowsError(try loadFile(store, asFolder))
 
         // A record kept under another root.
-        let root = Root.of(record: bytes("one"))
+        let root = Root.of(alg: .sha256, record: bytes("one"))
         try store.put(.record, root.hash, bytes("two"))
         XCTAssertThrowsError(try loadRecord(store, root)) { error in
             guard case ScionicError.corrupt = error else {
@@ -129,7 +129,7 @@ final class StoreTests: XCTestCase {
     }
 
     func testAStoreIsHeldToWhatLendingPromises() throws {
-        let item = try ChunkRef.of(bytes("right"))
+        let item = try ChunkRef.of(.sha256, bytes("right"))
         // What lending a chunk gave, and what was handed on of it.
         func lend(calls: Int, says: Bool, passesOver: Bool, kept: String) -> (Result<Bool, any Error>, [[UInt8]]) {
             let store = LendingStore(calls: calls, says: says, passesOver: passesOver)
@@ -165,6 +165,30 @@ final class StoreTests: XCTestCase {
             }
             XCTAssertTrue(seen.isEmpty)
         }
+    }
+
+    func testStoreHoldsSHA256AndSHA3_512TreesSideBySide() throws {
+        let temp = try TempDir("store-coexist")
+        let folder = try sampleFolder(temp.path, "sample")
+        let store = MemoryStore()
+        let root256 = try build(store, path: folder, options: smallOptions(hash: .sha256))
+        let root512 = try build(store, path: folder, options: smallOptions(hash: .sha3_512))
+        XCTAssertNotEqual(root256, root512)
+        XCTAssertEqual(root256.alg, .sha256)
+        XCTAssertEqual(root512.alg, .sha3_512)
+        XCTAssertEqual(store.count(.record), 2)
+        XCTAssertEqual(store.count(.fileList), 12)
+        XCTAssertEqual(store.count(.folderList), 10)
+        XCTAssertEqual(store.count(.chunk), 152)
+
+        let summary256 = try verify(store, root256, options: VerifyOptions(rechunk: true))
+        let summary512 = try verify(store, root512, options: VerifyOptions(rechunk: true))
+        XCTAssertEqual(summary256.files, summary512.files)
+        XCTAssertEqual(summary256.folders, summary512.folders)
+        XCTAssertEqual(summary256.record.top.size, summary512.record.top.size)
+        XCTAssertEqual(summary256.record.totals.chunks, summary512.record.totals.chunks)
+        XCTAssertEqual(summary256.record.totals.chunkBytes, summary512.record.totals.chunkBytes)
+        XCTAssertGreaterThan(summary512.record.totals.listBytes, summary256.record.totals.listBytes)
     }
 }
 

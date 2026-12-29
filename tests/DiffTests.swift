@@ -134,4 +134,28 @@ final class DiffTests: XCTestCase {
         assertFails(try diff(store, old: empty, new: second))
         XCTAssertEqual(try diff(store, old: empty, new: empty), [])
     }
+
+    func testDiffWorksForSHA3_512AndRefusesMixedAlgorithms() throws {
+        let temp = try TempDir("diff-sha3")
+        let folder = try sampleFolder(temp.path, "sample")
+        let store = MemoryStore()
+        let old256 = try build(store, path: folder, options: smallOptions(hash: .sha256))
+        let old512 = try build(store, path: folder, options: smallOptions(hash: .sha3_512))
+        XCTAssertEqual(try diff(store, old: old512, new: old512), [])
+
+        try writeFile(folder + "/added.txt", bytes("brand new"))
+        let new512 = try build(store, path: folder, options: smallOptions(hash: .sha3_512))
+        let changes = try diff(store, old: old512, new: new512)
+        XCTAssertEqual(changes.map(\.path), ["added.txt"])
+        if case let .added(path, entry) = changes[0] {
+            XCTAssertEqual(path, "added.txt")
+            XCTAssertEqual(entry.alg, .sha3_512)
+        } else {
+            XCTFail("\(changes)")
+        }
+
+        // Diffing trees of different hash algorithms is refused.
+        assertFails(try diff(store, old: old256, new: old512), "invalidData")
+        assertFails(try diff(store, old: old512, new: old256), "invalidData")
+    }
 }

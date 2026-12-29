@@ -17,7 +17,7 @@ import Foundation
 import XCTest
 @testable import ScionicMerkleTree
 
-private let vectorsManifestSHA256 = "b10f53a722468ee53c69952f2b9ba1421a02608528be6ae4df753a35d0a5cba8"
+private let vectorsManifestSHA256 = "bf1c07939e5ec379cb47693258e9575115ce0ee91726466e1a18408c5bba875f"
 private let fastcdcManifestSHA256 = "7624a7eb87315adc6920aac0cec2155ed7e28b3271396c6ad242312ee6b1abc5"
 
 struct VectorsManifest: Decodable {
@@ -47,6 +47,7 @@ struct VectorPart: Decodable {
 
 struct VectorTree: Decodable {
     let name: String
+    let hash: String
     let chunking: String
     let extra: [String: String]
     let top: VectorNode
@@ -77,6 +78,7 @@ struct VectorChunk: Decodable, Equatable {
 
 struct VectorTarget: Decodable {
     let kind: String
+    let alg: String
     let hash: String
     let size: UInt64
 }
@@ -117,6 +119,7 @@ struct VectorRefused: Decodable {
     let kind: String
     let what: String
     let bytes: String?
+    let alg: String?
     let chunking: String?
     let against: VectorTarget?
     let name: String?
@@ -124,11 +127,11 @@ struct VectorRefused: Decodable {
 
     enum CodingKeys: String, CodingKey {
         case kind = "as"
-        case what, bytes, chunking, against, name, text
+        case what, bytes, alg, chunking, against, name, text
     }
 }
 
-private let targetShape = Shape.object(["kind": .value, "hash": .value, "size": .value])
+private let targetShape = Shape.object(["kind": .value, "alg": .value, "hash": .value, "size": .value])
 
 private let vectorShapes: [String: Shape] = [
     "node": .object(
@@ -147,6 +150,7 @@ private let vectorsShape = Shape.object([
     "bytes": .value,
     "trees": .array(.object([
         "name": .value,
+        "hash": .value,
         "chunking": .value,
         "extra": .map(.value),
         "top": .named("node"),
@@ -176,10 +180,10 @@ private let vectorsShape = Shape.object([
     "connection": .object(["tree": .value, "sent": .value, "received": .value]),
     "refused": .array(.object(
         [
-            "as": .value, "what": .value, "bytes": .value, "chunking": .value, "against": targetShape,
+            "as": .value, "what": .value, "bytes": .value, "alg": .value, "chunking": .value, "against": targetShape,
             "name": .value, "text": .value,
         ],
-        optional: ["bytes", "chunking", "against", "name", "text"]
+        optional: ["bytes", "alg", "chunking", "against", "name", "text"]
     )),
 ])
 
@@ -191,10 +195,17 @@ func readVectors() throws -> VectorsManifest {
         shape: vectorsShape,
         names: vectorShapes
     )
-    guard manifest.format == "scionic-vectors-1" else {
+    guard manifest.format == "scionic-vectors-2" else {
         throw TestFailure("the manifest is of the format \(manifest.format)")
     }
     return manifest
+}
+
+func algOf(_ name: String) throws -> HashAlg {
+    guard let alg = HashAlg(name: name) else {
+        throw TestFailure("the manifest names an unsupported hash algorithm: \(name)")
+    }
+    return alg
 }
 
 func targetOf(_ described: VectorTarget) throws -> Target {
@@ -207,7 +218,8 @@ func targetOf(_ described: VectorTarget) throws -> Target {
     default:
         throw TestFailure("the manifest names a \(described.kind)")
     }
-    return Target(kind: kind, hash: try Hash(hex: described.hash), size: described.size)
+    let alg = try algOf(described.alg)
+    return Target(kind: kind, hash: try Hash(alg, hex: described.hash), size: described.size)
 }
 
 func extraOf(_ values: [String: String]?) throws -> ExtraData {
@@ -266,7 +278,8 @@ struct BuiltVector {
 
 func buildVector(_ described: VectorTree, fromStream: Bool = false) throws -> BuiltVector {
     let store = MemoryStore()
-    let builder = Builder(store: store, chunking: try Chunking(tag: Array(described.chunking.utf8)))
+    let alg = try algOf(described.hash)
+    let builder = Builder(store: store, chunking: try Chunking(tag: Array(described.chunking.utf8)), hash: alg)
     let root = try builder.finish(top: buildNode(builder, described.top, fromStream: fromStream), extra: extraOf(described.extra))
     return BuiltVector(store: store, root: root)
 }
@@ -378,14 +391,19 @@ private func inputOf(_ chunkCase: FastCDCCase, _ cases: [FastCDCCase]) throws ->
 final class VectorsTests: XCTestCase {
     func testEveryTreeOfTheSharedVectorsIsBuiltByteForByte() throws {
         let manifest = try readVectors()
-        XCTAssertGreaterThanOrEqual(manifest.trees.count, 7, "the manifest lists too few trees")
+        XCTAssertGreaterThanOrEqual(manifest.trees.count, 11, "the manifest lists too few trees")
+        var algs = Set<HashAlg>()
         for described in manifest.trees {
+            let alg = try algOf(described.hash)
+            algs.insert(alg)
             let built = try buildVector(described)
             let name = described.name
+            XCTAssertEqual(built.root.alg, alg, name)
             XCTAssertEqual(built.root.text, described.root, name)
             XCTAssertEqual(built.root.hash.hex, described.rootHash, name)
             XCTAssertEqual(try Root(text: described.root), built.root, name)
             let record = try recordOf(built.store, built.root)
+            XCTAssertEqual(record.alg, alg, name)
             XCTAssertEqual(hexText(record.encode()), described.record, name)
             XCTAssertEqual(record.top.size, described.size, name)
             XCTAssertEqual(record.totals.chunks, described.chunks, name)
@@ -398,7 +416,7 @@ final class VectorsTests: XCTestCase {
             let bundle = BytesSink()
             try exportBundle(built.store, built.root, to: bundle)
             XCTAssertEqual(bundle.bytes.count, described.bundleLength, name)
-            XCTAssertEqual(Hash.of(bundle.bytes).hex, described.bundleSha256, name)
+            XCTAssertEqual(Hash.sha256(bundle.bytes).hex, described.bundleSha256, name)
             XCTAssertEqual(Array(bundle.bytes.prefix(8)), Scionic.bundleMagic, name)
             var lists: [VectorList] = []
             var chunks: [VectorChunk] = []
@@ -406,13 +424,13 @@ final class VectorsTests: XCTestCase {
                 let body = Array(frame[1...])
                 switch frame[0] {
                 case FrameTag.fileList:
-                    let list = try FileList(decoding: body)
+                    let list = try FileList(decoding: body, alg: alg)
                     lists.append(VectorList(kind: "file", hash: list.hash.hex, size: list.size, bytes: hexText(body)))
                 case FrameTag.folderList:
-                    let list = try FolderList(decoding: body)
+                    let list = try FolderList(decoding: body, alg: alg)
                     lists.append(VectorList(kind: "folder", hash: list.hash.hex, size: list.size, bytes: hexText(body)))
                 case FrameTag.chunk:
-                    chunks.append(VectorChunk(hash: Hash.of(body).hex, length: UInt64(body.count)))
+                    chunks.append(VectorChunk(hash: Hash.of(alg, body).hex, length: UInt64(body.count)))
                 default:
                     break
                 }
@@ -436,6 +454,7 @@ final class VectorsTests: XCTestCase {
             // Every file reads back as the bytes it was built from.
             try checkReadsBack(described.top, record.top, fetched, name)
         }
+        XCTAssertEqual(algs, Set(HashAlg.allCases), "the manifest must cover both hash algorithms")
     }
 
     private func checkReadsBack(_ node: VectorNode, _ target: Target, _ store: MemoryStore, _ tree: String) throws {
@@ -459,13 +478,13 @@ final class VectorsTests: XCTestCase {
 
     func testEveryBranchOfTheSharedVectorsIsShownAndCheckedByteForByte() throws {
         let manifest = try readVectors()
-        XCTAssertGreaterThanOrEqual(manifest.branches.count, 9, "the manifest lists too few branches")
+        XCTAssertGreaterThanOrEqual(manifest.branches.count, 12, "the manifest lists too few branches")
         for shown in manifest.branches {
             let sample = try sampleOf(manifest, shown.tree)
             let of = try targetOf(shown.of)
             XCTAssertEqual(try sample.at(shown.path), of, "\(shown.path) is not what the manifest says is there")
             let given = try Frame(decoding: hexBytes(shown.frame))
-            let label = "\(shown.path) \(shown.start) to \(shown.end)"
+            let label = "\(shown.tree): \(shown.path) \(shown.start) to \(shown.end)"
             if of.kind == .file {
                 let branch = try fileOf(sample.store, of).open(start: shown.start, end: shown.end)
                 XCTAssertEqual(hexText(fileBranchFrame(branch)), shown.frame, label)
@@ -493,7 +512,7 @@ final class VectorsTests: XCTestCase {
 
     func testEveryNameOfTheSharedVectorsIsAnsweredByteForByte() throws {
         let manifest = try readVectors()
-        XCTAssertGreaterThanOrEqual(manifest.names.count, 8, "the manifest lists too few names")
+        XCTAssertGreaterThanOrEqual(manifest.names.count, 11, "the manifest lists too few names")
         var found = 0
         var absent = 0
         for asked in manifest.names {
@@ -501,7 +520,7 @@ final class VectorsTests: XCTestCase {
             let of = try targetOf(asked.of)
             XCTAssertEqual(try sample.at(asked.path), of, "\(asked.path) is not what the manifest says is there")
             let list = try folderOf(sample.store, of)
-            let label = "\(asked.name) in \(asked.path)"
+            let label = "\(asked.tree): \(asked.name) in \(asked.path)"
             XCTAssertEqual(hexText(folderBranchFrame(try list.openName(asked.name))), asked.frame, label)
             guard case let .folderBranch(given) = try Frame(decoding: hexBytes(asked.frame)) else {
                 XCTFail("\(label): the frame is no branch of a folder's list")
@@ -521,7 +540,7 @@ final class VectorsTests: XCTestCase {
 
     func testEveryRequestOfTheSharedVectorsIsAnsweredByteForByte() throws {
         let manifest = try readVectors()
-        XCTAssertGreaterThanOrEqual(manifest.answers.count, 12, "the manifest lists too few answers")
+        XCTAssertGreaterThanOrEqual(manifest.answers.count, 16, "the manifest lists too few answers")
         var kinds = Set<UInt8>()
         for asked in manifest.answers {
             let sample = try sampleOf(manifest, asked.tree)
@@ -579,7 +598,7 @@ final class VectorsTests: XCTestCase {
 
     func testEverythingTheSharedVectorsSayMustBeRefusedIsRefused() throws {
         let manifest = try readVectors()
-        XCTAssertGreaterThanOrEqual(manifest.refused.count, 76, "the manifest lists too few inputs that must be refused")
+        XCTAssertGreaterThanOrEqual(manifest.refused.count, 91, "the manifest lists too few inputs that must be refused")
         var kinds: [String: Int] = [:]
         for forged in manifest.refused {
             kinds[forged.kind, default: 0] += 1
@@ -587,6 +606,7 @@ final class VectorsTests: XCTestCase {
             let content = try hexBytes(forged.bytes ?? "")
             // What the forgery is held against is read first, so that only the
             // library's refusal counts as one.
+            let alg = try forged.alg.map(algOf)
             let against = try forged.against.map(targetOf)
             let chunking = try forged.chunking.map { try Chunking(tag: Array($0.utf8)) }
             func needed<Value>(_ value: Value?) throws -> Value {
@@ -595,16 +615,18 @@ final class VectorsTests: XCTestCase {
                 }
                 return value
             }
-            let needs: (Target?, Chunking?, String?, String?) = (against, chunking, forged.name, forged.text)
             switch forged.kind {
+            case "file-list", "folder-list":
+                _ = try needed(alg)
             case "file-branch", "folder-branch", "folder-name":
-                _ = try needed(needs.0)
+                _ = try needed(against)
             case "file-list-chunking":
-                _ = try needed(needs.1)
+                let listAlg = try needed(alg)
+                _ = try needed(chunking)
                 // The list is well formed, and does not fit a way of chunking.
-                XCTAssertNoThrow(try FileList(decoding: content), "\(label): the list does not read")
+                XCTAssertNoThrow(try FileList(decoding: content, alg: listAlg), "\(label): the list does not read")
             case "root":
-                _ = try needed(needs.3)
+                _ = try needed(forged.text)
             default:
                 break
             }
@@ -613,11 +635,11 @@ final class VectorsTests: XCTestCase {
                 case "record":
                     _ = try Record(decoding: content)
                 case "file-list":
-                    _ = try FileList(decoding: content)
+                    _ = try FileList(decoding: content, alg: alg!)
                 case "file-list-chunking":
-                    try FileList(decoding: content).checkChunking(chunking!)
+                    try FileList(decoding: content, alg: alg!).checkChunking(chunking!)
                 case "folder-list":
-                    _ = try FolderList(decoding: content)
+                    _ = try FolderList(decoding: content, alg: alg!)
                 case "file-branch":
                     _ = try FileBranch(decoding: content).check(file: against!, chunking: nil)
                 case "folder-branch":
@@ -660,7 +682,7 @@ final class VectorsTests: XCTestCase {
             for chunk in Chunking.fastCDCv1.cut(data) {
                 end += chunk.count
                 ends.append(end)
-                hashes.append(Hash.of(chunk).hex)
+                hashes.append(Hash.sha256(chunk).hex)
             }
             XCTAssertEqual(ends, chunkCase.boundaries, "\(name): where the chunks end")
             XCTAssertEqual(hashes, chunkCase.chunkSha256, "\(name): the chunks' hashes")
@@ -701,8 +723,8 @@ final class VectorsTests: XCTestCase {
                 XCTFail("\(chunkCase.name) edits a case the manifest does not have")
                 continue
             }
-            let inBase = Set(Chunking.fastCDCv1.cut(try inputOf(base, manifest.cases)).map { Hash.of($0) })
-            let shared = Chunking.fastCDCv1.cut(try inputOf(chunkCase, manifest.cases)).map { inBase.contains(Hash.of($0)) }
+            let inBase = Set(Chunking.fastCDCv1.cut(try inputOf(base, manifest.cases)).map { Hash.sha256($0) })
+            let shared = Chunking.fastCDCv1.cut(try inputOf(chunkCase, manifest.cases)).map { inBase.contains(Hash.sha256($0)) }
             XCTAssertEqual(shared, chunkCase.reused, "\(chunkCase.name): which chunks are shared with the base")
             let new = shared.filter { !$0 }.count
             XCTAssertTrue((1...4).contains(new), "\(chunkCase.name): \(new) new chunks")

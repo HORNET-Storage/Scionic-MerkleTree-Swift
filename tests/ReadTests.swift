@@ -199,7 +199,7 @@ final class ReadTests: XCTestCase {
         for path in ["", "/", "weights/", "/weights", "weights//shards", "weights/../readme.txt", "."] {
             assertFails(try lookup(store, root, path: path), nil, path)
         }
-        assertFails(try lookup(store, Root.of(record: bytes("no such tree")), path: "readme.txt"))
+        assertFails(try lookup(store, Root.of(alg: .sha256, record: bytes("no such tree")), path: "readme.txt"))
     }
 
     func testATreeWrittenToDiskBuildsToTheSameRoot() throws {
@@ -300,5 +300,19 @@ final class ReadTests: XCTestCase {
         try writeToDisk(store, root, to: dest)
         XCTAssertEqual(try fileBytes(dest + "/sub/nul.txt"), bytes("content"))
         #endif
+    }
+
+    func testSHA3_512TreeReadsAndWritesBackToSameRoot() throws {
+        let (temp, store, root) = try sampleTree("read-write-sha3", hash: .sha3_512)
+        XCTAssertEqual(root.alg, .sha3_512)
+        let model = try XCTUnwrap(lookup(store, root, path: "weights/model.bin"))
+        XCTAssertEqual(try readFile(store, model.target), corpusBytes("model", 1_000))
+        let out = BytesSink()
+        try readRange(store, model.target, offset: 100, length: 250, to: out)
+        XCTAssertEqual(out.bytes, Array(corpusBytes("model", 1_000)[100..<350]))
+        let dest = temp.join("written-sha3")
+        try writeToDisk(store, root, to: dest)
+        XCTAssertEqual(try filesUnder(dest), try filesUnder(temp.join("sample")))
+        XCTAssertEqual(try build(MemoryStore(), path: dest, options: smallOptions(hash: .sha3_512)), root)
     }
 }

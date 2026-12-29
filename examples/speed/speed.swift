@@ -89,7 +89,7 @@ func speed<Out: TextOutputStream>(_ megabytes: Int, _ folder: String?, to out: i
     started = DispatchTime.now()
     var mixed: UInt8 = 0
     for chunk in chunks {
-        mixed ^= Hash.of(chunk).withUnsafeBytes { $0[0] }
+        mixed ^= Hash.sha256(chunk).withUnsafeBytes { $0[0] }
     }
     report(&out, "hashed", seconds(since: started), data.count)
 

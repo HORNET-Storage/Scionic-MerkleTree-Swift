@@ -44,11 +44,11 @@ private let askHave: UInt8 = 0x39
 
 extension Scionic {
     /// What starts a bundle: a tree written out as one stream of frames.
-    public static let bundleMagic: [UInt8] = Array("SCIONIC".utf8) + [0x01]
+    public static let bundleMagic: [UInt8] = Array("SCIONIC".utf8) + [0x02]
     /// The most bytes a request may take. The longest one asks for a name in a
-    /// folder: its first byte, the folder's hash, and the longest name with its
-    /// length.
-    public static let maxRequestBytes = 35 + maxNameBytes
+    /// folder: its first byte, the hash algorithm byte, the longest hash (64
+    /// bytes), and the longest name with its length.
+    public static let maxRequestBytes = 1 + 1 + maxDigestBytes + 2 + maxNameBytes
 }
 
 /// The most bytes that are set aside for a frame before they have come. A
@@ -87,10 +87,10 @@ public enum Request: Hashable, Sendable {
 
     public func encode() -> [UInt8] {
         var out: [UInt8] = []
-        out.reserveCapacity(49)
+        out.reserveCapacity(82)
         func one(_ tag: UInt8, _ hash: Hash) {
             out.append(tag)
-            out.append(hash)
+            out.appendTagged(hash)
         }
         func ranged(_ tag: UInt8, _ hash: Hash, _ start: UInt64, _ count: UInt32) {
             one(tag, hash)
@@ -131,7 +131,7 @@ public enum Request: Hashable, Sendable {
     public init(decoding bytes: [UInt8]) throws {
         var reader = ByteReader(bytes, what: "a request")
         let tag = try reader.u8()
-        let hash = try reader.hash()
+        let hash = try reader.taggedHash()
         switch tag {
         case askRecord:
             self = .record(Root(hash: hash))

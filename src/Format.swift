@@ -61,11 +61,20 @@ public struct Target: Hashable, Sendable {
         self.size = size
     }
 
+    /// The hash algorithm used by this target.
+    public var alg: HashAlg { hash.alg }
+
     func require(_ kind: Kind) throws {
         guard self.kind == kind else {
             throw invalid(kind == .file
                 ? "a folder was given where a file is needed"
                 : "a file was given where a folder is needed")
+        }
+    }
+
+    func requireAlg(_ alg: HashAlg) throws {
+        guard hash.alg == alg else {
+            throw invalid("a target uses another hash algorithm")
         }
     }
 }
@@ -256,18 +265,23 @@ public struct ChunkRef: Hashable, Sendable {
         self.length = length
     }
 
-    /// The item for a chunk with these bytes. A chunk holds 1 byte to 8 MiB.
-    public static func of(_ bytes: [UInt8]) throws -> ChunkRef {
-        try bytes.withUnsafeBytes { try of($0) }
+    /// The item for a chunk with these bytes, hashed with `alg`. A chunk holds
+    /// 1 byte to 8 MiB.
+    public static func of(_ alg: HashAlg, _ bytes: [UInt8]) throws -> ChunkRef {
+        try bytes.withUnsafeBytes { try of(alg, $0) }
     }
 
-    /// The item for a chunk with these bytes. A chunk holds 1 byte to 8 MiB.
-    public static func of(_ bytes: UnsafeRawBufferPointer) throws -> ChunkRef {
+    /// The item for a chunk with these bytes, hashed with `alg`. A chunk holds
+    /// 1 byte to 8 MiB.
+    public static func of(_ alg: HashAlg, _ bytes: UnsafeRawBufferPointer) throws -> ChunkRef {
         guard bytes.count >= 1, bytes.count <= Scionic.maxChunkBytes else {
             throw invalid("a chunk does not hold 1 byte to 8 MiB")
         }
-        return ChunkRef(hash: sha256(bytes), length: UInt32(bytes.count))
+        return ChunkRef(hash: hashBytes(alg, bytes), length: UInt32(bytes.count))
     }
+
+    /// The hash algorithm of this chunk item.
+    public var alg: HashAlg { hash.alg }
 
     func check() throws {
         guard length >= 1, Int(length) <= Scionic.maxChunkBytes else {
@@ -283,7 +297,7 @@ public struct ChunkRef: Hashable, Sendable {
 
     /// Whether `bytes` are the chunk this item names.
     public func matches(_ bytes: UnsafeRawBufferPointer) -> Bool {
-        bytes.count == Int(length) && sha256(bytes) == hash
+        bytes.count == Int(length) && hashBytes(hash.alg, bytes) == hash
     }
 
     func encode(into out: inout [UInt8]) {
@@ -291,20 +305,21 @@ public struct ChunkRef: Hashable, Sendable {
         out.appendU32(length)
     }
 
-    static func decode(_ reader: inout ByteReader) throws -> ChunkRef {
-        let item = ChunkRef(hash: try reader.hash(), length: try reader.u32())
+    static func decode(_ reader: inout ByteReader, alg: HashAlg) throws -> ChunkRef {
+        let item = ChunkRef(hash: try reader.hash(alg), length: try reader.u32())
         try item.check()
         return item
     }
 
     /// The item's leaf in its file's tree.
-    var leaf: Node {
-        let digest = withUnsafeTemporaryAllocation(byteCount: 37, alignment: 8) { buffer -> Hash in
+    public var leaf: Node {
+        let alg = hash.alg
+        let digest = withUnsafeTemporaryAllocation(byteCount: 1 + alg.listItemBytes, alignment: 8) { buffer -> Hash in
             var out = RawWriter(buffer)
             out.u8(fileLeafMark)
             out.hash(hash)
             out.u32(length)
-            return sha256(UnsafeRawBufferPointer(buffer))
+            return hashBytes(alg, UnsafeRawBufferPointer(buffer))
         }
         return Node(hash: digest, size: UInt64(length))
     }
@@ -355,9 +370,14 @@ public struct Entry: Hashable, Sendable {
         target.hash
     }
 
+    /// The hash algorithm of the target under this entry.
+    public var alg: HashAlg {
+        target.alg
+    }
+
     /// How many bytes the entry takes in its folder's list.
     public var encodedCount: Int {
-        1 + 8 + 32 + 2 + nameBytes.count + extra.encodedCount
+        11 + target.alg.digestLen + nameBytes.count + extra.encodedCount
     }
 
     func encode(into out: inout [UInt8]) {
@@ -369,10 +389,10 @@ public struct Entry: Hashable, Sendable {
         extra.encode(into: &out)
     }
 
-    static func decode(_ reader: inout ByteReader) throws -> Entry {
+    static func decode(_ reader: inout ByteReader, alg: HashAlg) throws -> Entry {
         let kind = try Kind.from(byte: reader.u8())
         let size = try reader.u64()
-        let hash = try reader.hash()
+        let hash = try reader.hash(alg)
         let nameCount = Int(try reader.u16())
         let name = Array(try reader.take(nameCount))
         guard utf8Text(name) != nil else {
@@ -384,23 +404,24 @@ public struct Entry: Hashable, Sendable {
     }
 
     /// The entry's leaf in its folder's tree.
-    var leaf: Node {
+    public var leaf: Node {
         var bytes: [UInt8] = []
         bytes.reserveCapacity(1 + encodedCount)
         bytes.append(folderLeafMark)
         encode(into: &bytes)
-        return Node(hash: sha256(bytes), size: target.size)
+        return Node(hash: hashBytes(target.alg, bytes), size: target.size)
     }
 }
 
 private func ownerHash(_ mark: UInt8, _ count: UInt64, _ size: UInt64, _ list: Hash) -> Hash {
-    withUnsafeTemporaryAllocation(byteCount: 49, alignment: 8) { buffer -> Hash in
+    let alg = list.alg
+    return withUnsafeTemporaryAllocation(byteCount: 17 + alg.digestLen, alignment: 8) { buffer -> Hash in
         var out = RawWriter(buffer)
         out.u8(mark)
         out.u64(count)
         out.u64(size)
         out.hash(list)
-        return sha256(UnsafeRawBufferPointer(buffer))
+        return hashBytes(alg, UnsafeRawBufferPointer(buffer))
     }
 }
 
@@ -418,6 +439,7 @@ public func folderHash(count: UInt64, size: UInt64, list: Hash) -> Hash {
 
 /// Holds a rebuilt top against the file or folder it should be the top of.
 private func confirm(_ target: Target, _ count: UInt64, _ top: Node) throws {
+    try target.requireAlg(top.hash.alg)
     let what: String
     let hash: Hash
     switch target.kind {
@@ -456,6 +478,7 @@ func partitionPoint(_ count: Int, _ isAfter: (Int) -> Bool) -> Int {
 
 /// A file: the list of its chunks, in the file's order.
 public struct FileList: Hashable, Sendable {
+    public let alg: HashAlg
     public let items: [ChunkRef]
     /// How many bytes the file holds.
     public let size: UInt64
@@ -463,47 +486,52 @@ public struct FileList: Hashable, Sendable {
     /// and the size, and nothing about where the file sits.
     public let hash: Hash
 
-    /// The file with these chunks, in this order. A chunk that occurs twice is
-    /// listed twice. No chunks at all is the empty file.
-    public init(items: [ChunkRef]) throws {
+    /// The file with these chunks, in this order, hashed with `alg`. A chunk
+    /// that occurs twice is listed twice. No chunks at all is the empty file.
+    public init(alg: HashAlg, items: [ChunkRef]) throws {
         var leaves: [Leaf] = []
         leaves.reserveCapacity(items.count)
         for item in items {
+            guard item.alg == alg else {
+                throw invalid("a chunk uses another hash algorithm than its file")
+            }
             try item.check()
             leaves.append(Leaf(node: item.leaf))
         }
-        let top = try topOf(.file, leaves)
-        self.init(items: items, size: top.size, hash: fileHash(count: UInt64(items.count), size: top.size, list: top.hash))
+        let top = try topOf(alg, .file, leaves)
+        self.init(alg: alg, items: items, size: top.size, hash: fileHash(count: UInt64(items.count), size: top.size, list: top.hash))
     }
 
-    private init(items: [ChunkRef], size: UInt64, hash: Hash) {
+    private init(alg: HashAlg, items: [ChunkRef], size: UInt64, hash: Hash) {
+        self.alg = alg
         self.items = items
         self.size = size
         self.hash = hash
     }
 
-    /// Reads the items of a whole list: 36 bytes for each chunk.
-    static func items(of bytes: [UInt8]) throws -> [ChunkRef] {
-        guard bytes.count % Scionic.listItemBytes == 0 else {
+    /// Reads the items of a whole list: `alg.listItemBytes` bytes for each chunk.
+    static func items(of bytes: [UInt8], alg: HashAlg) throws -> [ChunkRef] {
+        let itemBytes = alg.listItemBytes
+        guard bytes.count % itemBytes == 0 else {
             throw invalid("a file's list is not a whole number of items")
         }
         var reader = ByteReader(bytes, what: "a file's list")
         var items: [ChunkRef] = []
-        items.reserveCapacity(bytes.count / Scionic.listItemBytes)
+        items.reserveCapacity(bytes.count / itemBytes)
         while !reader.isEmpty {
-            items.append(try ChunkRef.decode(&reader))
+            items.append(try ChunkRef.decode(&reader, alg: alg))
         }
         return items
     }
 
-    /// Reads a whole list: 36 bytes for each chunk.
-    public init(decoding bytes: [UInt8]) throws {
-        try self.init(items: FileList.items(of: bytes))
+    /// Reads a whole list: `alg.listItemBytes` bytes for each chunk.
+    public init(decoding bytes: [UInt8], alg: HashAlg) throws {
+        try self.init(alg: alg, items: FileList.items(of: bytes, alg: alg))
     }
 
     public func encode() -> [UInt8] {
         var out: [UInt8] = []
-        out.reserveCapacity(items.count * Scionic.listItemBytes)
+        out.reserveCapacity(items.count * alg.listItemBytes)
         for item in items {
             item.encode(into: &out)
         }
@@ -521,7 +549,7 @@ public struct FileList: Hashable, Sendable {
 
     /// How many bytes the list takes.
     public var encodedCount: UInt64 {
-        UInt64(items.count) * UInt64(Scionic.listItemBytes)
+        UInt64(items.count) * UInt64(alg.listItemBytes)
     }
 
     /// Whether every chunk has a length that `chunking` gives.
@@ -540,18 +568,18 @@ public struct FileList: Hashable, Sendable {
     /// Shows chunks `start` up to, not including, `end`. This hashes the whole
     /// list each time: keep an `OpenFile` to show many parts.
     public func open(start: UInt64, end: UInt64) throws -> FileBranch {
-        try open(with: ListTree(kind: .file, leaves: leaves), start: start, end: end)
+        try open(with: ListTree(alg: alg, kind: .file, leaves: leaves), start: start, end: end)
     }
 
     func open(with tree: ListTree, start: UInt64, end: UInt64) throws -> FileBranch {
         let carried = try tree.open(start: start, end: end)
-        return FileBranch(count: count, start: start, items: Array(items[Int(start)..<Int(end)]), carried: carried)
+        return FileBranch(alg: alg, count: count, start: start, items: Array(items[Int(start)..<Int(end)]), carried: carried)
     }
 
     /// A list as it is said to be, with no hashing: for an `OpenFile` that
     /// hashed it already.
-    static func hashed(items: [ChunkRef], top: Node) -> FileList {
-        FileList(items: items, size: top.size, hash: fileHash(count: UInt64(items.count), size: top.size, list: top.hash))
+    static func hashed(alg: HashAlg, items: [ChunkRef], top: Node) -> FileList {
+        FileList(alg: alg, items: items, size: top.size, hash: fileHash(count: UInt64(items.count), size: top.size, list: top.hash))
     }
 }
 
@@ -563,16 +591,19 @@ public struct OpenFile: Sendable {
     /// Where each chunk starts, and after the last one the file's size.
     let starts: [UInt64]
 
+    /// The hash algorithm used by this file.
+    public var alg: HashAlg { list.alg }
+
     public init(_ list: FileList) throws {
-        self.init(list: list, tree: try ListTree(kind: .file, leaves: list.leaves))
+        self.init(list: list, tree: try ListTree(alg: list.alg, kind: .file, leaves: list.leaves))
     }
 
-    /// Reads a whole list as `FileList(decoding:)` does, and keeps its tree.
+    /// Reads a whole list as `FileList(decoding:alg:)` does, and keeps its tree.
     /// The list is hashed once for both.
-    public init(decoding bytes: [UInt8]) throws {
-        let items = try FileList.items(of: bytes)
-        let tree = try ListTree(kind: .file, leaves: items.map { Leaf(node: $0.leaf) })
-        self.init(list: FileList.hashed(items: items, top: try tree.top()), tree: tree)
+    public init(decoding bytes: [UInt8], alg: HashAlg) throws {
+        let items = try FileList.items(of: bytes, alg: alg)
+        let tree = try ListTree(alg: alg, kind: .file, leaves: items.map { Leaf(node: $0.leaf) })
+        self.init(list: FileList.hashed(alg: alg, items: items, top: try tree.top()), tree: tree)
     }
 
     private init(list: FileList, tree: ListTree) {
@@ -622,6 +653,8 @@ public struct OpenFile: Sendable {
 
 /// A branch of a file's list, with the nodes that stand for the rest of it.
 public struct FileBranch: Hashable, Sendable {
+    /// The hash algorithm used by this branch.
+    public let alg: HashAlg
     /// How many chunks the whole file is said to have.
     public let count: UInt64
     /// The number of the first chunk shown.
@@ -629,7 +662,8 @@ public struct FileBranch: Hashable, Sendable {
     public let items: [ChunkRef]
     public let carried: [Carried]
 
-    init(count: UInt64, start: UInt64, items: [ChunkRef], carried: [Carried]) {
+    init(alg: HashAlg, count: UInt64, start: UInt64, items: [ChunkRef], carried: [Carried]) {
+        self.alg = alg
         self.count = count
         self.start = start
         self.items = items
@@ -638,7 +672,8 @@ public struct FileBranch: Hashable, Sendable {
 
     public func encode() -> [UInt8] {
         var out: [UInt8] = []
-        out.reserveCapacity(22 + items.count * Scionic.listItemBytes + carried.count * 40)
+        out.reserveCapacity(23 + items.count * alg.listItemBytes + carried.count * (alg.digestLen + 8))
+        out.append(alg.code)
         out.appendU64(count)
         out.appendU64(start)
         out.appendU32(UInt32(items.count))
@@ -655,21 +690,22 @@ public struct FileBranch: Hashable, Sendable {
 
     public init(decoding bytes: [UInt8]) throws {
         var reader = ByteReader(bytes, what: "a branch of a file's list")
+        let alg = try reader.alg()
         let (count, start, shown) = try branchHeader(&reader)
-        guard shown != 0, reader.remaining / Scionic.listItemBytes >= shown else {
+        guard shown != 0, reader.remaining / alg.listItemBytes >= shown else {
             throw invalid("a branch of a file's list is cut short, or shows nothing")
         }
         var items: [ChunkRef] = []
         items.reserveCapacity(shown)
         for _ in 0..<shown {
-            items.append(try ChunkRef.decode(&reader))
+            items.append(try ChunkRef.decode(&reader, alg: alg))
         }
         var carried: [Carried] = []
         for _ in 0..<(try carriedCount(&reader)) {
-            carried.append(Carried(node: Node(hash: try reader.hash(), size: try reader.u64())))
+            carried.append(Carried(node: Node(hash: try reader.hash(alg), size: try reader.u64())))
         }
         try reader.finish()
-        self.init(count: count, start: start, items: items, carried: carried)
+        self.init(alg: alg, count: count, start: start, items: items, carried: carried)
     }
 
     /// Checks the branch against the file it is said to be a part of, and gives
@@ -678,6 +714,7 @@ public struct FileBranch: Hashable, Sendable {
     @discardableResult
     public func check(file: Target, chunking: Chunking?) throws -> UInt64 {
         try file.require(.file)
+        try file.requireAlg(alg)
         if let chunking {
             try chunking.checkCount(size: file.size, count: count)
             for (place, item) in zip(start..., items) {
@@ -685,6 +722,7 @@ public struct FileBranch: Hashable, Sendable {
             }
         }
         let shown = try checkBranch(
+            alg: alg,
             kind: .file,
             count: count,
             start: start,
@@ -721,6 +759,7 @@ private func carriedCount(_ reader: inout ByteReader) throws -> Int {
 
 /// A folder: the list of its entries, sorted by name, with no name twice.
 public struct FolderList: Hashable, Sendable {
+    public let alg: HashAlg
     public let entries: [Entry]
     /// How many bytes of file content are under the folder.
     public let size: UInt64
@@ -731,14 +770,21 @@ public struct FolderList: Hashable, Sendable {
     /// How many bytes the list takes.
     public let encodedCount: UInt64
 
-    /// The folder with these entries. They must be in the order of their names'
-    /// bytes, with no name twice. No entries is the empty folder.
-    public init(entries: [Entry]) throws {
-        let top = try topOf(.folder, entries.map { Leaf(node: $0.leaf, name: $0.nameBytes) })
-        self.init(entries: entries, top: top)
+    /// The folder with these entries, hashed with `alg`. They must be in the
+    /// order of their names' bytes, with no name twice. No entries is the
+    /// empty folder.
+    public init(alg: HashAlg, entries: [Entry]) throws {
+        for entry in entries {
+            guard entry.alg == alg else {
+                throw invalid("an entry uses another hash algorithm than its folder")
+            }
+        }
+        let top = try topOf(alg, .folder, entries.map { Leaf(node: $0.leaf, name: $0.nameBytes) })
+        self.init(alg: alg, entries: entries, top: top)
     }
 
-    private init(entries: [Entry], top: Node) {
+    private init(alg: HashAlg, entries: [Entry], top: Node) {
+        self.alg = alg
         self.entries = entries
         self.size = top.size
         self.hash = folderHash(count: UInt64(entries.count), size: top.size, list: top.hash)
@@ -746,18 +792,18 @@ public struct FolderList: Hashable, Sendable {
     }
 
     /// Reads the entries of a whole list, one after another.
-    static func entries(of bytes: [UInt8]) throws -> [Entry] {
+    static func entries(of bytes: [UInt8], alg: HashAlg) throws -> [Entry] {
         var reader = ByteReader(bytes, what: "a folder's list")
         var entries: [Entry] = []
         while !reader.isEmpty {
-            entries.append(try Entry.decode(&reader))
+            entries.append(try Entry.decode(&reader, alg: alg))
         }
         return entries
     }
 
     /// Reads a whole list: its entries, one after another.
-    public init(decoding bytes: [UInt8]) throws {
-        try self.init(entries: FolderList.entries(of: bytes))
+    public init(decoding bytes: [UInt8], alg: HashAlg) throws {
+        try self.init(alg: alg, entries: FolderList.entries(of: bytes, alg: alg))
     }
 
     public func encode() -> [UInt8] {
@@ -810,32 +856,32 @@ public struct FolderList: Hashable, Sendable {
     /// Shows entries `start` up to, not including, `end`. This hashes the whole
     /// list each time: keep an `OpenFolder` to show many parts.
     public func open(start: UInt64, end: UInt64) throws -> FolderBranch {
-        try open(with: ListTree(kind: .folder, leaves: leaves), start: start, end: end)
+        try open(with: ListTree(alg: alg, kind: .folder, leaves: leaves), start: start, end: end)
     }
 
     /// Shows the entry at the one place where `name` can be. It answers whether
     /// the folder has the name, whichever way the answer falls.
     public func openName(_ name: String) throws -> FolderBranch {
-        try openName(with: ListTree(kind: .folder, leaves: leaves), name: Array(name.utf8))
+        try openName(with: ListTree(alg: alg, kind: .folder, leaves: leaves), name: Array(name.utf8))
     }
 
     func open(with tree: ListTree, start: UInt64, end: UInt64) throws -> FolderBranch {
         let carried = try tree.open(start: start, end: end)
-        return FolderBranch(count: count, start: start, entries: Array(entries[Int(start)..<Int(end)]), carried: carried)
+        return FolderBranch(alg: alg, count: count, start: start, entries: Array(entries[Int(start)..<Int(end)]), carried: carried)
     }
 
     func openName(with tree: ListTree, name: [UInt8]) throws -> FolderBranch {
         try checkName(bytes: name)
         guard let place = placeOf(bytes: name) else {
-            return .empty
+            return .empty(alg)
         }
         return try open(with: tree, start: place, end: place + 1)
     }
 
     /// A list as it is said to be, with no hashing: for an `OpenFolder` that
     /// hashed it already.
-    static func hashed(entries: [Entry], top: Node) -> FolderList {
-        FolderList(entries: entries, top: top)
+    static func hashed(alg: HashAlg, entries: [Entry], top: Node) -> FolderList {
+        FolderList(alg: alg, entries: entries, top: top)
     }
 }
 
@@ -844,17 +890,20 @@ public struct OpenFolder: Sendable {
     public let list: FolderList
     let tree: ListTree
 
+    /// The hash algorithm used by this folder.
+    public var alg: HashAlg { list.alg }
+
     public init(_ list: FolderList) throws {
         self.list = list
-        self.tree = try ListTree(kind: .folder, leaves: list.leaves)
+        self.tree = try ListTree(alg: list.alg, kind: .folder, leaves: list.leaves)
     }
 
-    /// Reads a whole list as `FolderList(decoding:)` does, and keeps its tree.
+    /// Reads a whole list as `FolderList(decoding:alg:)` does, and keeps its tree.
     /// The list is hashed once for both.
-    public init(decoding bytes: [UInt8]) throws {
-        let entries = try FolderList.entries(of: bytes)
-        let tree = try ListTree(kind: .folder, leaves: entries.map { Leaf(node: $0.leaf, name: $0.nameBytes) })
-        self.list = FolderList.hashed(entries: entries, top: try tree.top())
+    public init(decoding bytes: [UInt8], alg: HashAlg) throws {
+        let entries = try FolderList.entries(of: bytes, alg: alg)
+        let tree = try ListTree(alg: alg, kind: .folder, leaves: entries.map { Leaf(node: $0.leaf, name: $0.nameBytes) })
+        self.list = FolderList.hashed(alg: alg, entries: entries, top: try tree.top())
         self.tree = tree
     }
 
@@ -877,6 +926,8 @@ public struct OpenFolder: Sendable {
 /// A branch of a folder's list, with the nodes that stand for the rest of it.
 /// A branch of an empty folder shows nothing, and carries nothing.
 public struct FolderBranch: Hashable, Sendable {
+    /// The hash algorithm used by this branch.
+    public let alg: HashAlg
     /// How many entries the whole folder is said to have.
     public let count: UInt64
     /// The place of the first entry shown.
@@ -884,7 +935,8 @@ public struct FolderBranch: Hashable, Sendable {
     public let entries: [Entry]
     public let carried: [Carried]
 
-    init(count: UInt64, start: UInt64, entries: [Entry], carried: [Carried]) {
+    init(alg: HashAlg, count: UInt64, start: UInt64, entries: [Entry], carried: [Carried]) {
+        self.alg = alg
         self.count = count
         self.start = start
         self.entries = entries
@@ -892,10 +944,13 @@ public struct FolderBranch: Hashable, Sendable {
     }
 
     /// The branch of an empty folder: it shows nothing, and carries nothing.
-    static let empty = FolderBranch(count: 0, start: 0, entries: [], carried: [])
+    static func empty(_ alg: HashAlg) -> FolderBranch {
+        FolderBranch(alg: alg, count: 0, start: 0, entries: [], carried: [])
+    }
 
     public func encode() -> [UInt8] {
         var out: [UInt8] = []
+        out.append(alg.code)
         out.appendU64(count)
         out.appendU64(start)
         out.appendU32(UInt32(entries.count))
@@ -914,22 +969,23 @@ public struct FolderBranch: Hashable, Sendable {
 
     public init(decoding bytes: [UInt8]) throws {
         var reader = ByteReader(bytes, what: "a branch of a folder's list")
+        let alg = try reader.alg()
         let (count, start, shown) = try branchHeader(&reader)
         if (shown == 0) != (count == 0) {
             throw invalid("a branch of a folder's list shows nothing")
         }
-        // An entry takes 45 bytes at least, so a count is held to the bytes.
-        guard reader.remaining / 45 >= shown else {
+        // An entry takes `alg.minEntryBytes` at least, so a count is held to the bytes.
+        guard reader.remaining / alg.minEntryBytes >= shown else {
             throw invalid("a branch of a folder's list is cut short")
         }
         var entries: [Entry] = []
         entries.reserveCapacity(shown)
         for _ in 0..<shown {
-            entries.append(try Entry.decode(&reader))
+            entries.append(try Entry.decode(&reader, alg: alg))
         }
         var carried: [Carried] = []
         for index in 0..<(try carriedCount(&reader)) {
-            let node = Node(hash: try reader.hash(), size: try reader.u64())
+            let node = Node(hash: try reader.hash(alg), size: try reader.u64())
             let nameCount = Int(try reader.u16())
             // The first carried node of a branch that does not start the list
             // is the node that begins the list. No fork hashes a name for it,
@@ -949,7 +1005,7 @@ public struct FolderBranch: Hashable, Sendable {
         if count == 0 && !carried.isEmpty {
             throw invalid("a branch of an empty folder carries nodes")
         }
-        self.init(count: count, start: start, entries: entries, carried: carried)
+        self.init(alg: alg, count: count, start: start, entries: entries, carried: carried)
     }
 
     private var leaves: [Leaf] {
@@ -961,14 +1017,15 @@ public struct FolderBranch: Hashable, Sendable {
     /// for its name ends.
     public func check(folder: Target) throws {
         try folder.require(.folder)
+        try folder.requireAlg(alg)
         if count == 0 {
             guard entries.isEmpty, carried.isEmpty, start == 0 else {
                 throw invalid("a branch of an empty folder shows something")
             }
-            try confirm(folder, 0, .emptyList)
+            try confirm(folder, 0, .emptyList(alg))
             return
         }
-        let shown = try checkBranch(kind: .folder, count: count, start: start, opened: leaves, carried: carried)
+        let shown = try checkBranch(alg: alg, kind: .folder, count: count, start: start, opened: leaves, carried: carried)
         try confirm(folder, count, shown.top)
     }
 
@@ -983,6 +1040,7 @@ public struct FolderBranch: Hashable, Sendable {
     func check(folder: Target, nameBytes name: [UInt8]) throws -> Entry? {
         try checkName(bytes: name)
         try folder.require(.folder)
+        try folder.requireAlg(alg)
         if count == 0 {
             try check(folder: folder)
             return nil
@@ -991,6 +1049,7 @@ public struct FolderBranch: Hashable, Sendable {
             throw invalid("a name is answered by one entry, and no more")
         }
         let (shown, present) = try checkLookup(
+            alg: alg,
             count: count,
             index: start,
             entry: Leaf(node: entry.leaf, name: entry.nameBytes),
@@ -1045,14 +1104,18 @@ public struct Record: Hashable, Sendable {
         self.chunking = chunking
     }
 
+    /// The hash algorithm used by this tree.
+    public var alg: HashAlg { top.alg }
+
     public init(decoding bytes: [UInt8]) throws {
         var reader = ByteReader(bytes, what: "a record")
         guard try reader.u8() == recordMark else {
             throw invalid("a record does not start with its mark")
         }
+        let alg = try reader.alg()
         let kind = try Kind.from(byte: reader.u8())
         let size = try reader.u64()
-        let hash = try reader.hash()
+        let hash = try reader.hash(alg)
         let totals = Totals(chunks: try reader.u64(), chunkBytes: try reader.u64(), listBytes: try reader.u64())
         let extra = try ExtraData.decode(&reader)
         try reader.finish()
@@ -1069,9 +1132,11 @@ public struct Record: Hashable, Sendable {
     }
 
     public func encode() -> [UInt8] {
+        let alg = self.alg
         var out: [UInt8] = []
-        out.reserveCapacity(66 + extra.encodedCount)
+        out.reserveCapacity(alg.recordFixedBytes + extra.encodedCount)
         out.append(recordMark)
+        out.append(alg.code)
         out.append(top.kind.rawValue)
         out.appendU64(top.size)
         out.append(top.hash)
@@ -1084,20 +1149,21 @@ public struct Record: Hashable, Sendable {
 
     /// The tree's root: the hash of the record.
     public var root: Root {
-        Root.of(record: encode())
+        Root.of(alg: alg, record: encode())
     }
 }
 
 /// What must hold between a record's numbers in any tree. Whether the totals
 /// are right is checked against the whole tree.
 private func checkTotals(_ top: Target, _ totals: Totals) throws {
+    let itemBytes = UInt64(top.alg.listItemBytes)
     let (most, mostOverflow) = totals.chunks.multipliedReportingOverflow(by: UInt64(Scionic.maxChunkBytes))
-    let (least, leastOverflow) = totals.chunks.multipliedReportingOverflow(by: UInt64(Scionic.listItemBytes))
+    let (least, leastOverflow) = totals.chunks.multipliedReportingOverflow(by: itemBytes)
     let fits = totals.chunks <= totals.chunkBytes
         && totals.chunkBytes <= top.size
         && (mostOverflow || totals.chunkBytes <= most)
         && (!leastOverflow && totals.listBytes >= least)
-        && (top.kind == .folder || totals.listBytes % UInt64(Scionic.listItemBytes) == 0)
+        && (top.kind == .folder || totals.listBytes % itemBytes == 0)
     guard fits else {
         throw invalid("a record's totals cannot belong to any tree")
     }

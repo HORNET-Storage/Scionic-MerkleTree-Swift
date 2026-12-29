@@ -66,11 +66,11 @@ final class DamageTests: XCTestCase {
     func testAListThatLiesAboutAChunkCannotCostAStoreTheChunk() throws {
         // A sound chunk of 16 bytes, and a file's list that gives it 15.
         let whole = corpusBytes("sound", 16)
-        let item = try ChunkRef.of(whole)
-        let lying = try FileList(items: [ChunkRef(hash: item.hash, length: 15)])
+        let item = try ChunkRef.of(.sha256, whole)
+        let lying = try FileList(alg: .sha256, items: [ChunkRef(hash: item.hash, length: 15)])
         let totals = Totals(chunks: 1, chunkBytes: 15, listBytes: 36)
         let record = try Record(top: lying.target, totals: totals, chunking: smallChunks())
-        let root = Root.of(record: record.encode())
+        let root = Root.of(alg: .sha256, record: record.encode())
         let forger = MemoryStore()
         try forger.put(.record, root.hash, record.encode())
         try forger.put(.fileList, lying.hash, lying.encode())

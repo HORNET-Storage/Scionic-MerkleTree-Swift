@@ -16,14 +16,15 @@ func assertClean(_ store: MemoryStore, file: StaticString = #filePath, line: UIn
             let bytes = try kept(store, kind, hash)
             switch kind {
             case .chunk:
-                XCTAssertEqual(Hash.of(bytes), hash, file: file, line: line)
+                XCTAssertEqual(Hash.of(hash.alg, bytes), hash, file: file, line: line)
             case .fileList:
-                XCTAssertEqual(try FileList(decoding: bytes).hash, hash, file: file, line: line)
+                XCTAssertEqual(try FileList(decoding: bytes, alg: hash.alg).hash, hash, file: file, line: line)
             case .folderList:
-                XCTAssertEqual(try FolderList(decoding: bytes).hash, hash, file: file, line: line)
+                XCTAssertEqual(try FolderList(decoding: bytes, alg: hash.alg).hash, hash, file: file, line: line)
             case .record:
-                XCTAssertEqual(Root.of(record: bytes).hash, hash, file: file, line: line)
-                _ = try Record(decoding: bytes)
+                XCTAssertEqual(Root.of(alg: hash.alg, record: bytes).hash, hash, file: file, line: line)
+                let record = try Record(decoding: bytes)
+                XCTAssertEqual(record.alg, hash.alg, file: file, line: line)
             }
         }
     }
@@ -145,9 +146,9 @@ final class ForgeryTests: XCTestCase {
             ("an item more", { frame in frame[0] == FrameTag.fileList && frame.count > 1 ? frame + moreItems : nil }),
             ("an entry less", { frame in
                 guard frame[0] == FrameTag.folderList,
-                      let list = try? FolderList(decoding: Array(frame[1...])),
+                      let list = try? FolderList(decoding: Array(frame[1...]), alg: .sha256),
                       !list.entries.isEmpty,
-                      let shorter = try? FolderList(entries: Array(list.entries.dropLast()))
+                      let shorter = try? FolderList(alg: .sha256, entries: Array(list.entries.dropLast()))
                 else {
                     return nil
                 }
@@ -208,20 +209,20 @@ final class ForgeryTests: XCTestCase {
         XCTAssertEqual(try honestBranch.check(folder: weights, name: "model.bin")?.name, "model.bin")
         let honest = honestBranch.encode()
 
-        // The entry that is shown starts 20 bytes into the branch: its kind, its
-        // size, its hash, and then its name.
+        // The entry that is shown starts 21 bytes into the branch (after alg,
+        // count, start, shown): its kind, its size, its hash, and then its name.
         func with(_ at: Int, _ value: UInt8) throws {
             var forged = honest
             forged[at] = value
             _ = try FolderBranch(decoding: forged).check(folder: weights, name: "model.bin")
         }
-        assertFails(try with(20, 2), nil, "the file shown as a folder")
-        assertFails(try with(28, honest[28] ^ 1), nil, "another size")
-        assertFails(try with(29, honest[29] ^ 1), nil, "another hash")
-        assertFails(try with(60, honest[60] ^ 1), nil, "another hash")
-        assertFails(try with(63, UInt8(ascii: "n")), nil, "another name")
-        assertFails(try with(15, honest[15] ^ 1), nil, "another place")
-        assertFails(try with(7, honest[7] &+ 1), nil, "another count")
+        assertFails(try with(21, 2), nil, "the file shown as a folder")
+        assertFails(try with(29, honest[29] ^ 1), nil, "another size")
+        assertFails(try with(30, honest[30] ^ 1), nil, "another hash")
+        assertFails(try with(61, honest[61] ^ 1), nil, "another hash")
+        assertFails(try with(64, UInt8(ascii: "n")), nil, "another name")
+        assertFails(try with(16, honest[16] ^ 1), nil, "another place")
+        assertFails(try with(8, honest[8] &+ 1), nil, "another count")
 
         // The neighbour's branch, with the neighbour passed off under the name
         // that was asked for, and the branch of the wrong place as proof that the
@@ -261,7 +262,7 @@ final class ForgeryTests: XCTestCase {
         let fileList = try fileOf(source, model)
         let branch = try fileList.open(start: 6, end: 9).encode()
         XCTAssertEqual(try FileBranch(decoding: branch).check(file: model, chunking: nil), 96)
-        for at in [20, 51, 52, 55] {
+        for at in [21, 52, 53, 56] {
             var forged = branch
             forged[at] ^= 1
             assertFails(try FileBranch(decoding: forged).check(file: model, chunking: nil), nil, "byte \(at)")
@@ -308,7 +309,7 @@ final class ForgeryTests: XCTestCase {
         XCTAssertEqual(list.entries[1].name, "empty.bin")
         XCTAssertEqual(flipped[before], 1)
         flipped[before] = 2
-        XCTAssertNoThrow(try FolderList(decoding: flipped))
+        XCTAssertNoThrow(try FolderList(decoding: flipped, alg: .sha256))
         let flippedFrame = Oracle.frame(FrameTag.folderList, flipped)
         let (result, _) = try fetchTampered(source, root) { request, frames in
             request[0] == 0x31 ? [flippedFrame] : frames
@@ -324,7 +325,7 @@ final class ForgeryTests: XCTestCase {
         let oddRoot = try builder.finish(top: odd)
         let dest = MemoryStore()
         try fetch(dest, oddRoot, from: TestPeer(store))
-        let plain = Hash.of(listBytes)
+        let plain = Hash.sha256(listBytes)
         XCTAssertTrue(try dest.has(.chunk, plain))
         XCTAssertFalse(try dest.has(.fileList, plain))
         XCTAssertFalse(try dest.has(.fileList, model.hash))
@@ -394,7 +395,7 @@ final class ForgeryTests: XCTestCase {
         assertFails(try Remote(peer: TestPeer(source) { _, _ in [otherRecord] }, root: root), "hashMismatch")
         // The record that was asked for, with one of its totals changed.
         var changed = try kept(source, .record, root.hash)
-        changed[45] ^= 1
+        changed[46] ^= 1
         assertFails(try Remote(peer: TestPeer(source) { _, _ in [changed] }, root: root))
     }
 
@@ -506,7 +507,7 @@ final class ForgeryTests: XCTestCase {
 
         // A peer that never sends the file's last chunk.
         var (result, dest) = try fetchTampered(source, root) { _, frames in
-            frames.filter { $0[0] != FrameTag.chunk || Hash.of(Array($0[1...])) != last.hash }
+            frames.filter { $0[0] != FrameTag.chunk || Hash.sha256(Array($0[1...])) != last.hash }
         }
         XCTAssertEqual(failure(result)?.caseName, "peer")
         var out = BytesSink()
@@ -516,14 +517,14 @@ final class ForgeryTests: XCTestCase {
 
         // The last chunk, one byte short.
         (result, _) = try fetchTampered(source, root) { _, frames in
-            frames.map { $0[0] == FrameTag.chunk && Hash.of(Array($0[1...])) == last.hash ? Array($0.dropLast()) : $0 }
+            frames.map { $0[0] == FrameTag.chunk && Hash.sha256(Array($0[1...])) == last.hash ? Array($0.dropLast()) : $0 }
         }
         XCTAssertNotNil(failure(result))
 
         // A chunk that holds nothing, in its place: it is not a chunk at all,
         // whoever takes it, and nothing of a stretch is handed out after it.
         (result, _) = try fetchTampered(source, root) { _, frames in
-            frames.map { $0[0] == FrameTag.chunk && Hash.of(Array($0[1...])) == last.hash ? [FrameTag.chunk] : $0 }
+            frames.map { $0[0] == FrameTag.chunk && Hash.sha256(Array($0[1...])) == last.hash ? [FrameTag.chunk] : $0 }
         }
         XCTAssertEqual(failure(result)?.caseName, "invalidData")
         let emptied = try Remote(peer: TestPeer(source) { request, frames in request[0] == 0x37 ? [[FrameTag.chunk]] + frames.dropFirst() : frames }, root: root)
@@ -576,9 +577,9 @@ final class ForgeryTests: XCTestCase {
                 Oracle.Entry.file(name, Oracle.sha(bytes("\(name)\(place)")), 1)
             }
             let (folderHash, size) = Oracle.folderHash(entries)
-            let folder = Target(kind: .folder, hash: try Hash(bytes: folderHash), size: size)
-            let record = Oracle.recordBytes(2, size, folderHash, (0, 0, UInt64(Oracle.folderListBytes(entries).count)), Oracle.chunkingTag("fixed-16"))
-            let root = Root.of(record: record)
+            let folder = Target(kind: .folder, hash: try Hash(.sha256, bytes: folderHash), size: size)
+            let record = Oracle.recordBytes(.sha256, 2, size, folderHash, (0, 0, UInt64(Oracle.folderListBytes(entries).count)), Oracle.chunkingTag("fixed-16"))
+            let root = Root.of(alg: .sha256, record: record)
 
             // Whole, the list is refused as soon as it is read.
             let whole = Oracle.frame(FrameTag.folderList, Oracle.folderListBytes(entries))
@@ -626,7 +627,7 @@ final class ForgeryTests: XCTestCase {
         let chunks = (0..<5).map { corpusBytes("p\($0)", 16) }
         let items = chunks.map { Oracle.Item.of($0) }
         let (hash, size) = Oracle.fileHash(items)
-        let file = Target(kind: .file, hash: try Hash(bytes: hash), size: size)
+        let file = Target(kind: .file, hash: try Hash(.sha256, bytes: hash), size: size)
         func check(_ frame: [UInt8]) throws -> UInt64 {
             try FileBranch(decoding: Array(frame[1...])).check(file: file, chunking: nil)
         }
@@ -651,7 +652,7 @@ final class ForgeryTests: XCTestCase {
         let four = Array(items[..<4])
         let leaves = Oracle.fileLeaves(four)
         let (fourHash, fourSize) = Oracle.fileHash(four)
-        let fourFile = Target(kind: .file, hash: try Hash(bytes: fourHash), size: fourSize)
+        let fourFile = Target(kind: .file, hash: try Hash(.sha256, bytes: fourHash), size: fourSize)
         let forks = [leaves.node(0, 2), leaves.node(2, 2)].map { Oracle.Item(hash: $0.hash, length: UInt32($0.size)) }
         let branch = try FileBranch(decoding: Array(Oracle.fileBranchFrame(forks, 0, 2)[1...]))
         assertFails(try branch.check(file: fourFile, chunking: nil))
@@ -661,7 +662,7 @@ final class ForgeryTests: XCTestCase {
         XCTAssertNotEqual(Oracle.fileLeaves(Array(items[..<1])).top().hash, Oracle.fileLeaves(Array(items[..<2])).top().hash)
         // The library and the rule written a second time agree on what the honest
         // file is.
-        let built = try FileList(decoding: Oracle.fileListBytes(items))
+        let built = try FileList(decoding: Oracle.fileListBytes(items), alg: .sha256)
         XCTAssertEqual(built.hash, file.hash)
         XCTAssertEqual(built.target.size, size)
     }
@@ -699,7 +700,7 @@ final class ForgeryTests: XCTestCase {
         let totals = try verify(source, deepestAllowed).record.totals
 
         // One folder more, and a record for it written without the builder.
-        let over = try FolderList(entries: [Entry(name: "d", target: inner)])
+        let over = try FolderList(alg: .sha256, entries: [Entry(name: "d", target: inner)])
         try source.put(.folderList, over.hash, over.encode())
         var more = totals
         more.listBytes += over.encodedCount
@@ -787,10 +788,12 @@ final class ForgeryTests: XCTestCase {
             _ = try? Frame(decoding: frame)
             _ = try? Request(decoding: frame)
             _ = try? Record(decoding: frame)
-            _ = try? FileList(decoding: frame)
-            _ = try? FolderList(decoding: frame)
-            _ = try? OpenFile(decoding: frame)
-            _ = try? OpenFolder(decoding: frame)
+            _ = try? FileList(decoding: frame, alg: .sha256)
+            _ = try? FileList(decoding: frame, alg: .sha3_512)
+            _ = try? FolderList(decoding: frame, alg: .sha256)
+            _ = try? FolderList(decoding: frame, alg: .sha3_512)
+            _ = try? OpenFile(decoding: frame, alg: .sha256)
+            _ = try? OpenFolder(decoding: frame, alg: .sha256)
             _ = try? HaveMap(decoding: frame)
             if let branch = try? FileBranch(decoding: frame) {
                 _ = try? branch.check(file: model, chunking: nil)
@@ -816,5 +819,90 @@ final class ForgeryTests: XCTestCase {
         // Whatever got through was a true part of the tree.
         try assertOnlyFrom(dest, source)
         _ = try verify(source, root)
+    }
+
+    func testCrossAlgorithmForgeriesAreRefused() throws {
+        let (_, storeA, root256) = try sampleTree("forge-xalg-256", hash: .sha256)
+        let (_, storeB, root512) = try sampleTree("forge-xalg-512", hash: .sha3_512)
+        let rec256 = try kept(storeA, .record, root256.hash)
+        let rec512 = try kept(storeB, .record, root512.hash)
+
+        // A SHA-256 record hashed with SHA3-512 produces a syntactically valid
+        // bafkriq... root, yet the record's own algorithm byte disagrees with the
+        // root's CID multihash code. Every entry point must refuse it.
+        let mismatched512 = Root.of(alg: .sha3_512, record: rec256)
+        let mismatched256 = Root.of(alg: .sha256, record: rec512)
+        for (fakeRoot, fakeRecord) in [(mismatched512, rec256), (mismatched256, rec512)] {
+            let dest = MemoryStore()
+            assertFails(try Intake(store: dest, root: fakeRoot).accept(fakeRecord))
+            XCTAssertEqual(try contents(dest), [])
+
+            let peer = ScriptedPeer { _ in [fakeRecord] }
+            assertFails(try fetch(dest, fakeRoot, from: peer))
+            assertFails(try Remote(peer: peer, root: fakeRoot))
+            XCTAssertEqual(try contents(dest), [])
+
+            let poisoned = MemoryStore()
+            try poisoned.put(.record, fakeRoot.hash, fakeRecord)
+            assertFails(try verify(poisoned, fakeRoot))
+        }
+
+        // A branch of one algorithm offered against a target of the other is refused.
+        let model256 = try targetAt(storeA, root256, "weights/model.bin")
+        let model512 = try targetAt(storeB, root512, "weights/model.bin")
+        let branch256 = try fileOf(storeA, model256).open(start: 0, end: 1)
+        let branch512 = try fileOf(storeB, model512).open(start: 0, end: 1)
+        assertFails(try branch256.check(file: model512, chunking: nil))
+        assertFails(try branch512.check(file: model256, chunking: nil))
+
+        let weights256 = try targetAt(storeA, root256, "weights")
+        let weights512 = try targetAt(storeB, root512, "weights")
+        let fbranch256 = try folderOf(storeA, weights256).openName("model.bin")
+        let fbranch512 = try folderOf(storeB, weights512).openName("model.bin")
+        assertFails(try fbranch256.check(folder: weights512))
+        assertFails(try fbranch256.check(folder: weights512, name: "model.bin"))
+        assertFails(try fbranch512.check(folder: weights256))
+        assertFails(try fbranch512.check(folder: weights256, name: "model.bin"))
+
+        // Unknown algorithm codes are refused in records, branches, and requests.
+        for badAlg: UInt8 in [0x00, 0x13, 0x16, 0x1e, 0xff] {
+            var r = rec256
+            r[1] = badAlg
+            assertFails(try Record(decoding: r))
+
+            var fb = branch256.encode()
+            fb[0] = badAlg
+            assertFails(try FileBranch(decoding: fb))
+
+            var db = fbranch256.encode()
+            db[0] = badAlg
+            assertFails(try FolderBranch(decoding: db))
+
+            var req = Request.record(root256).encode()
+            req[1] = badAlg
+            assertFails(try Request(decoding: req))
+        }
+
+        // Legacy v2 bundle magic ("SCIONIC\x01") is strictly refused.
+        let bundle = BytesSink()
+        try exportBundle(storeA, root256, to: bundle)
+        var legacy = bundle.bytes
+        XCTAssertEqual(Array(legacy.prefix(8)), Array("SCIONIC\u{02}".utf8))
+        legacy[7] = 0x01
+        assertFails(try importBundle(MemoryStore(), root256, from: BytesSource(legacy)), "invalidData")
+
+        // Every byte of a SHA3-512 branch is covered by the hash it is held against.
+        let encodedFile512 = branch512.encode()
+        for at in encodedFile512.indices {
+            var changed = encodedFile512
+            changed[at] ^= 0x01
+            XCTAssertFalse(passes { try FileBranch(decoding: changed).check(file: model512, chunking: nil) }, "sha3 file branch byte \(at)")
+        }
+        let encodedFolder512 = fbranch512.encode()
+        for at in encodedFolder512.indices {
+            var changed = encodedFolder512
+            changed[at] ^= 0x01
+            XCTAssertFalse(passes { try FolderBranch(decoding: changed).check(folder: weights512, name: "model.bin") }, "sha3 folder branch byte \(at)")
+        }
     }
 }

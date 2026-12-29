@@ -136,7 +136,7 @@ func readManifest<Manifest: Decodable>(
     names: [String: Shape] = [:]
 ) throws -> Manifest {
     let bytes = try packageFile("spec/" + path)
-    let got = Hash.of(bytes).hex
+    let got = Hash.sha256(bytes).hex
     guard got == sha256 else {
         throw TestFailure("spec/\(path) has the SHA-256 \(got), and these tests were written against \(sha256)")
     }

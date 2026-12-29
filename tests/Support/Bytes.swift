@@ -32,7 +32,7 @@ func corpusBytes(_ seed: String, _ length: Int) -> [UInt8] {
     var block: UInt64 = 0
     let prefix = bytes(seed)
     while out.count < length {
-        out.append(contentsOf: Hash.of(prefix + u64be(block)).bytes)
+        out.append(contentsOf: Hash.sha256(prefix + u64be(block)).bytes)
         block += 1
     }
     out.removeLast(out.count - length)

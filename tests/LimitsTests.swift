@@ -10,10 +10,10 @@ import XCTest
 /// the hash its parent gives it.
 private func treeWithAChunkOfTwoLengths() throws -> (record: Record, folder: FolderList, right: FileList, wrong: FileList, whole: [UInt8]) {
     let whole = corpusBytes("whole", 16)
-    let item = try ChunkRef.of(whole)
-    let right = try FileList(items: [item])
-    let wrong = try FileList(items: [ChunkRef(hash: item.hash, length: 15)])
-    let folder = try FolderList(entries: [Entry(name: "a", target: right.target), Entry(name: "b", target: wrong.target)])
+    let item = try ChunkRef.of(.sha256, whole)
+    let right = try FileList(alg: .sha256, items: [item])
+    let wrong = try FileList(alg: .sha256, items: [ChunkRef(hash: item.hash, length: 15)])
+    let folder = try FolderList(alg: .sha256, entries: [Entry(name: "a", target: right.target), Entry(name: "b", target: wrong.target)])
     let totals = Totals(chunks: 1, chunkBytes: 16, listBytes: 72 + folder.encodedCount)
     let record = try Record(top: folder.target, totals: totals, chunking: smallChunks())
     return (record, folder, right, wrong, whole)
@@ -100,8 +100,8 @@ final class LimitsTests: XCTestCase {
         _ = try remote.have(model)
         let limits = peer.wire.limits
         // 300 bytes lie in 20 chunks of 16 bytes at the most, the two at the ends
-        // counted: 23 bytes, 20 items, and 80 nodes of 40 bytes.
-        XCTAssertEqual(limits[1], 23 + 20 * 36 + 80 * 40)
+        // counted: 24 bytes (tag + alg + count + start + shown + carried), 20 items, and 80 nodes of 40 bytes.
+        XCTAssertEqual(limits[1], 24 + 20 * 36 + 80 * 40)
         XCTAssertEqual(limits[2], 17)
         // 63 chunks are 63 bits: 8 bytes, after the frame's first byte and the
         // count.
@@ -153,7 +153,7 @@ final class LimitsTests: XCTestCase {
         assertFails(try intake.accept(fileListFrame(tree.right.encode())), "intakeFailed")
         XCTAssertTrue(intake.requests(limit: 10).isEmpty)
         assertFails(try intake.finish(), "intakeFailed")
-        XCTAssertFalse(try dest.has(.chunk, ChunkRef.of(tree.whole).hash))
+        XCTAssertFalse(try dest.has(.chunk, ChunkRef.of(.sha256, tree.whole).hash))
 
         // A new intake goes on from what the store holds, and finds the same.
         let again = try Intake(store: dest, root: root)

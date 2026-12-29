@@ -110,10 +110,10 @@ final class ResponderTests: XCTestCase {
         let long = corpusBytes("frame-long", 4_000)
         let short = corpusBytes("frame-short", 10)
         for chunk in [long, short] {
-            try store.put(.chunk, Hash.of(chunk), chunk)
+            try store.put(.chunk, Hash.sha256(chunk), chunk)
         }
         func ask(_ chunk: [UInt8]) -> [UInt8] {
-            Request.chunk(Hash.of(chunk)).encode()
+            Request.chunk(Hash.sha256(chunk)).encode()
         }
         let responder = Responder(store)
         var sent: [[UInt8]] = []
@@ -147,35 +147,37 @@ final class ResponderTests: XCTestCase {
     }
 
     func testAListReadWithItsTreeIsTheListReadAlone() throws {
-        for count in [0, 1, 2, 3, 5, 8, 13, 100] {
-            let items = try (0..<count).map { try ChunkRef.of(corpusBytes("chunk-\($0)", 16)) }
-            let list = try FileList(items: items)
-            let open = try OpenFile(decoding: list.encode())
-            XCTAssertEqual(open.list, list, "\(count) chunks")
-            if count > 0 {
-                let end = UInt64(min(count, 3))
-                XCTAssertEqual(try open.open(start: 0, end: end).encode(), try OpenFile(list).open(start: 0, end: end).encode())
+        for alg in HashAlg.allCases {
+            for count in [0, 1, 2, 3, 5, 8, 13, 100] {
+                let items = try (0..<count).map { try ChunkRef.of(alg, corpusBytes("chunk-\($0)", 16)) }
+                let list = try FileList(alg: alg, items: items)
+                let open = try OpenFile(decoding: list.encode(), alg: alg)
+                XCTAssertEqual(open.list, list, "\(alg) \(count) chunks")
+                if count > 0 {
+                    let end = UInt64(min(count, 3))
+                    XCTAssertEqual(try open.open(start: 0, end: end).encode(), try OpenFile(list).open(start: 0, end: end).encode())
+                }
             }
-        }
-        let file = try FileList(items: [ChunkRef.of(bytes("some bytes"))]).target
-        func entry(_ number: Int) throws -> Entry {
-            try Entry(name: "name-\(padded(number, 3))", target: file)
-        }
-        for count in [0, 1, 2, 3, 7, 50] {
-            let list = try FolderList(entries: (0..<count).map(entry))
-            let open = try OpenFolder(decoding: list.encode())
-            XCTAssertEqual(open.list, list, "\(count) entries")
-            for name in ["name-000", "name-025", "not-there"] {
-                XCTAssertEqual(try open.openName(name).encode(), try OpenFolder(list).openName(name).encode(), name)
+            let file = try FileList(alg: alg, items: [ChunkRef.of(alg, bytes("some bytes"))]).target
+            func entry(_ number: Int) throws -> Entry {
+                try Entry(name: "name-\(padded(number, 3))", target: file)
             }
+            for count in [0, 1, 2, 3, 7, 50] {
+                let list = try FolderList(alg: alg, entries: (0..<count).map(entry))
+                let open = try OpenFolder(decoding: list.encode(), alg: alg)
+                XCTAssertEqual(open.list, list, "\(alg) \(count) entries")
+                for name in ["name-000", "name-025", "not-there"] {
+                    XCTAssertEqual(try open.openName(name).encode(), try OpenFolder(list).openName(name).encode(), "\(alg) \(name)")
+                }
+            }
+            // Entries out of order are no list, read either way. A list's bytes are
+            // its entries' bytes, one after another.
+            var unsorted: [UInt8] = []
+            for number in [2, 1] {
+                unsorted += try FolderList(alg: alg, entries: [entry(number)]).encode()
+            }
+            assertFails(try FolderList(decoding: unsorted, alg: alg))
+            assertFails(try OpenFolder(decoding: unsorted, alg: alg))
         }
-        // Entries out of order are no list, read either way. A list's bytes are
-        // its entries' bytes, one after another.
-        var unsorted: [UInt8] = []
-        for number in [2, 1] {
-            unsorted += try FolderList(entries: [entry(number)]).encode()
-        }
-        assertFails(try FolderList(decoding: unsorted))
-        assertFails(try OpenFolder(decoding: unsorted))
     }
 }

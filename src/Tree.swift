@@ -41,8 +41,10 @@ public struct Node: Hashable, Sendable {
         self.size = size
     }
 
-    /// What an empty list has in place of a tree.
-    public static let emptyList = Node(hash: .zero, size: 0)
+    /// What an empty list has in place of a tree for `alg`.
+    public static func emptyList(_ alg: HashAlg) -> Node {
+        Node(hash: .zero(alg), size: 0)
+    }
 }
 
 /// One item of a list as its tree sees it: the item's leaf, and for a
@@ -90,9 +92,10 @@ func split(_ width: UInt64) -> UInt64 {
     return 1 << UInt64(63 - (width - 1).leadingZeroBitCount)
 }
 
-/// Joins two halves. `leftItems` and `rightItems` say how many items of the
-/// list are under each.
+/// Joins two halves using `alg`. `leftItems` and `rightItems` say how many
+/// items of the list are under each.
 func fork(
+    _ alg: HashAlg,
     _ kind: ListKind,
     _ left: Node,
     _ leftItems: UInt64,
@@ -100,12 +103,15 @@ func fork(
     _ rightItems: UInt64,
     _ rightFirstName: [UInt8]
 ) throws -> Node {
+    guard left.hash.alg == alg, right.hash.alg == alg else {
+        throw invalid("a node uses another hash algorithm than its list")
+    }
     let (size, overflow) = left.size.addingReportingOverflow(right.size)
     if overflow {
         throw ScionicError.sizeOverflow(field: "list size")
     }
     let name = kind == .folder ? rightFirstName : []
-    let hash = withUnsafeTemporaryAllocation(byteCount: 97 + name.count, alignment: 8) { buffer -> Hash in
+    let hash = withUnsafeTemporaryAllocation(byteCount: 33 + 2 * alg.digestLen + name.count, alignment: 8) { buffer -> Hash in
         var out = RawWriter(buffer)
         out.u8(kind == .file ? fileFork : folderFork)
         out.hash(left.hash)
@@ -115,16 +121,19 @@ func fork(
         out.u64(right.size)
         out.u64(rightItems)
         out.bytes(name)
-        return sha256(UnsafeRawBufferPointer(buffer))
+        return hashBytes(alg, UnsafeRawBufferPointer(buffer))
     }
     return Node(hash: hash, size: size)
 }
 
-/// A whole list has to be short enough, and a folder's has to be sorted by
-/// name with no name twice.
-private func checkList(_ kind: ListKind, _ leaves: [Leaf]) throws {
+/// A whole list has to be short enough, every leaf has to use `alg`, and a
+/// folder's has to be sorted by name with no name twice.
+private func checkList(_ alg: HashAlg, _ kind: ListKind, _ leaves: [Leaf]) throws {
     if UInt64(leaves.count) > Scionic.maxListItems {
         throw invalid("a list holds more items than the format allows")
+    }
+    if leaves.contains(where: { $0.node.hash.alg != alg }) {
+        throw invalid("a leaf uses another hash algorithm than its list")
     }
     if kind == .folder && !namesAscend(leaves) {
         throw invalid("a folder's entries are not sorted by name, or a name is there twice")
@@ -142,13 +151,13 @@ private func namesAscend(_ leaves: [Leaf]) -> Bool {
     return true
 }
 
-/// The node on top of a whole list. An empty list gives `Node.emptyList`.
-public func topOf(_ kind: ListKind, _ leaves: [Leaf]) throws -> Node {
-    try checkList(kind, leaves)
-    return try topUnchecked(kind, leaves)
+/// The node on top of a whole list. An empty list gives `Node.emptyList(alg)`.
+public func topOf(_ alg: HashAlg, _ kind: ListKind, _ leaves: [Leaf]) throws -> Node {
+    try checkList(alg, kind, leaves)
+    return try topUnchecked(alg, kind, leaves)
 }
 
-private func topUnchecked(_ kind: ListKind, _ leaves: [Leaf]) throws -> Node {
+private func topUnchecked(_ alg: HashAlg, _ kind: ListKind, _ leaves: [Leaf]) throws -> Node {
     // Two whole trees of one width are joined as soon as they stand side by
     // side, so the stack holds one tree for each 1 bit of the count so far.
     // Each is kept with the place of its first item and its width.
@@ -157,17 +166,17 @@ private func topUnchecked(_ kind: ListKind, _ leaves: [Leaf]) throws -> Node {
         var right = (node: leaves[index].node, first: index, width: 1)
         while let left = stack.last, left.width == right.width {
             stack.removeLast()
-            let node = try fork(kind, left.node, UInt64(left.width), right.node, UInt64(right.width), leaves[right.first].name)
+            let node = try fork(alg, kind, left.node, UInt64(left.width), right.node, UInt64(right.width), leaves[right.first].name)
             right = (node: node, first: left.first, width: left.width * 2)
         }
         stack.append(right)
     }
     // What is left joins from the right: each is the left half of all after it.
     guard var top = stack.popLast() else {
-        return .emptyList
+        return .emptyList(alg)
     }
     while let left = stack.popLast() {
-        let node = try fork(kind, left.node, UInt64(left.width), top.node, UInt64(top.width), leaves[top.first].name)
+        let node = try fork(alg, kind, left.node, UInt64(left.width), top.node, UInt64(top.width), leaves[top.first].name)
         top = (node: node, first: left.first, width: left.width + top.width)
     }
     return top.node
@@ -176,6 +185,7 @@ private func topUnchecked(_ kind: ListKind, _ leaves: [Leaf]) throws -> Node {
 /// A list's tree kept whole, for showing parts of it. It keeps its own copy of
 /// the leaves, and of the names in a folder's list.
 public struct ListTree: Sendable {
+    public let alg: HashAlg
     let kind: ListKind
     let leaves: [Node]
     /// A folder's names, in the list's order. Empty for a file's list.
@@ -183,14 +193,17 @@ public struct ListTree: Sendable {
     /// `levels[j]` holds, in order, the nodes over `2^(j + 1)` items each.
     let levels: [[Node]]
 
-    public init(kind: ListKind, leaves: [Leaf]) throws {
-        try checkList(kind, leaves)
-        try self.init(unchecked: kind, leaves: leaves)
+    public init(alg: HashAlg, kind: ListKind, leaves: [Leaf]) throws {
+        try checkList(alg, kind, leaves)
+        try self.init(unchecked: alg, kind: kind, leaves: leaves)
     }
 
     /// A tree over a list that is not held to the rules: for tests that show
     /// what a list put together out of order can and cannot prove.
-    init(unchecked kind: ListKind, leaves: [Leaf]) throws {
+    init(unchecked alg: HashAlg, kind: ListKind, leaves: [Leaf]) throws {
+        if leaves.contains(where: { $0.node.hash.alg != alg }) {
+            throw invalid("a leaf uses another hash algorithm than its list")
+        }
         var levels: [[Node]] = []
         var belowWidth = 1
         while true {
@@ -212,11 +225,12 @@ public struct ListTree: Sendable {
                 }
                 let name = leaves[(pair * 2 + 1) * belowWidth].name
                 let items = UInt64(belowWidth)
-                level.append(try fork(kind, left, items, right, items, name))
+                level.append(try fork(alg, kind, left, items, right, items, name))
             }
             levels.append(level)
             belowWidth *= 2
         }
+        self.alg = alg
         self.kind = kind
         self.leaves = leaves.map(\.node)
         self.names = kind == .folder ? leaves.map(\.name) : []
@@ -236,7 +250,7 @@ public struct ListTree: Sendable {
     /// The node on top of the list.
     public func top() throws -> Node {
         if leaves.isEmpty {
-            return .emptyList
+            return .emptyList(alg)
         }
         return try node(0, leaves.count)
     }
@@ -253,7 +267,7 @@ public struct ListTree: Sendable {
         let leftWidth = Int(split(UInt64(width)))
         let left = try node(offset, leftWidth)
         let right = try node(offset + leftWidth, width - leftWidth)
-        return try fork(kind, left, UInt64(leftWidth), right, UInt64(width - leftWidth), name(offset + leftWidth))
+        return try fork(alg, kind, left, UInt64(leftWidth), right, UInt64(width - leftWidth), name(offset + leftWidth))
     }
 
     /// The nodes to send with items `start` up to, not including, `end`: one
@@ -293,13 +307,14 @@ public struct ListTree: Sendable {
 /// names send its name, so that an entry is never shown at a place where a
 /// search for its name would not find it.
 public func checkBranch(
+    alg: HashAlg,
     kind: ListKind,
     count: UInt64,
     start: UInt64,
     opened: [Leaf],
     carried: [Carried]
 ) throws -> Shown {
-    try Walk.run(kind: kind, count: count, start: start, opened: opened, carried: carried, lookup: nil)
+    try Walk.run(alg: alg, kind: kind, count: count, start: start, opened: opened, carried: carried, lookup: nil)
 }
 
 /// Rebuilds the top of a folder's list from the one entry at the place where
@@ -307,17 +322,19 @@ public func checkBranch(
 /// name left when it sorts before the fork's name and right otherwise, so for
 /// one folder and one name there is one place, and one answer.
 public func checkLookup(
+    alg: HashAlg,
     count: UInt64,
     index: UInt64,
     entry: Leaf,
     name: [UInt8],
     carried: [Carried]
 ) throws -> (shown: Shown, present: Bool) {
-    let shown = try Walk.run(kind: .folder, count: count, start: index, opened: [entry], carried: carried, lookup: name)
+    let shown = try Walk.run(alg: alg, kind: .folder, count: count, start: index, opened: [entry], carried: carried, lookup: name)
     return (shown, entry.name == name)
 }
 
 private struct Walk {
+    let alg: HashAlg
     let kind: ListKind
     let start: UInt64
     let end: UInt64
@@ -328,6 +345,7 @@ private struct Walk {
     let lookup: [UInt8]?
 
     static func run(
+        alg: HashAlg,
         kind: ListKind,
         count: UInt64,
         start: UInt64,
@@ -343,6 +361,12 @@ private struct Walk {
         guard !overflow, length > 0, end <= count else {
             throw invalid("the opened items are outside the list")
         }
+        if opened.contains(where: { $0.node.hash.alg != alg }) {
+            throw invalid("an opened leaf uses another hash algorithm")
+        }
+        if carried.contains(where: { $0.node.hash.alg != alg }) {
+            throw invalid("a carried node uses another hash algorithm")
+        }
         switch kind {
         case .file:
             if carried.contains(where: { !$0.firstName.isEmpty }) {
@@ -353,7 +377,7 @@ private struct Walk {
                 throw invalid("opened entries are not sorted by name, or a name is there twice")
             }
         }
-        var walk = Walk(kind: kind, start: start, end: end, opened: opened, carried: carried, lookup: lookup)
+        var walk = Walk(alg: alg, kind: kind, start: start, end: end, opened: opened, carried: carried, lookup: lookup)
         let (top, _) = try walk.node(0, count)
         if walk.nextCarried != carried.count {
             throw invalid("a branch carries more nodes than it needs")
@@ -402,7 +426,7 @@ private struct Walk {
         if kind == .folder {
             try checkNames(offset, middle, after, forkName)
         }
-        let joined = try fork(kind, left, middle - offset, right, after - middle, forkName)
+        let joined = try fork(alg, kind, left, middle - offset, right, after - middle, forkName)
         return (joined, firstName)
     }
 

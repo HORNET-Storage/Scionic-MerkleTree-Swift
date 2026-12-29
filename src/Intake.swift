@@ -42,7 +42,7 @@ private func storeHolds(_ store: any Store, _ item: ChunkRef, discard: Bool) thr
     guard let bytes = try store.get(.chunk, item.hash) else {
         return false
     }
-    if Hash.of(bytes) == item.hash {
+    if Hash.of(item.alg, bytes) == item.hash {
         throw ScionicError.sizeMismatch(what: "a held chunk", expected: UInt64(item.length), actual: size)
     }
     try damaged(in: store, discard: discard, .chunk, item.hash, "a stored chunk")
@@ -234,7 +234,7 @@ public final class Intake {
     /// has passed the checks of a tree that is taken in. Up to `threads` threads
     /// look in the store at once.
     static func measure(_ store: any Store, top: Target, chunking: Chunking, threads: Int) throws -> Totals {
-        let intake = Intake(bare: store, root: Root(hash: .zero), mode: Mode(threads: threads))
+        let intake = Intake(bare: store, root: Root(hash: .zero(top.alg)), mode: Mode(threads: threads))
         intake.measuring = chunking
         try intake.refer(top)
         try intake.drain()
@@ -294,7 +294,7 @@ public final class Intake {
             if let record, let slot = files[file] {
                 most = record.chunking.countBounds(size: slot.size).most
             }
-            limit = saturatingAdd(min(saturatingMultiply(Int(clamping: most), Scionic.listItemBytes), listsLeft), 1)
+            limit = saturatingAdd(min(saturatingMultiply(Int(clamping: most), root.alg.listItemBytes), listsLeft), 1)
         case .chunks, .chunk:
             limit = longestChunk + 1
         default:
@@ -386,6 +386,7 @@ public final class Intake {
     /// for in turn. A list that is not there is wanted, and so is one that is
     /// damaged there.
     private func drain() throws {
+        let alg = root.alg
         while let target = pending.popLast() {
             switch target.kind {
             case .folder:
@@ -393,7 +394,7 @@ public final class Intake {
                     want(target)
                     continue
                 }
-                if let list = try? FolderList(decoding: bytes), list.hash == target.hash {
+                if let list = try? FolderList(decoding: bytes, alg: alg), list.hash == target.hash {
                     try admitFolder(list)
                 } else {
                     try damaged(.folderList, target.hash, "a stored folder's list")
@@ -404,7 +405,7 @@ public final class Intake {
                     want(target)
                     continue
                 }
-                if let list = try? FileList(decoding: bytes), list.hash == target.hash {
+                if let list = try? FileList(decoding: bytes, alg: alg), list.hash == target.hash {
                     try admitFile(list)
                 } else {
                     try damaged(.fileList, target.hash, "a stored file's list")
@@ -579,13 +580,14 @@ public final class Intake {
     /// Chunks again every file that is held whole, and holds the result against
     /// the file's list. The chunks were hashed before this.
     fileprivate func rechunkHeld() throws {
+        let alg = root.alg
         let lists = toRechunk
         toRechunk = []
         for file in lists {
             guard let bytes = try store.get(.fileList, file) else {
                 continue
             }
-            let list = try FileList(decoding: bytes)
+            let list = try FileList(decoding: bytes, alg: alg)
             let whole = list.items.allSatisfy { item in
                 chunks[item.hash].map { $0.wantedAt == nil } ?? false
             }
@@ -663,23 +665,27 @@ public final class Intake {
                 throw ScionicError.notWanted(what: what)
             }
         }
+        let alg = root.alg
         switch tag {
         case FrameTag.record:
             let what = Arrived.record
             try asAsked(what, "a record")
-            guard Root.of(record: frame) == root else {
+            guard Root.of(alg: alg, record: frame) == root else {
                 throw ScionicError.hashMismatch(what: "a record")
             }
             if record != nil {
                 return Accepted(what: what, kept: false)
             }
             let decoded = try Record(decoding: frame)
+            guard decoded.alg == alg else {
+                throw invalid("a record uses another hash algorithm than its root")
+            }
             try store.put(.record, root.hash, frame)
             try taking { try $0.begin(decoded) }
             return Accepted(what: what, kept: true)
         case FrameTag.folderList:
             _ = try recorded()
-            let list = try FolderList(decoding: Array(body))
+            let list = try FolderList(decoding: Array(body), alg: alg)
             let what = Arrived.folderList(list.hash)
             try asAsked(what, "a folder's list")
             guard let slot = folders[list.hash] else {
@@ -700,7 +706,7 @@ public final class Intake {
             return Accepted(what: what, kept: true)
         case FrameTag.fileList:
             _ = try recorded()
-            let list = try FileList(decoding: Array(body))
+            let list = try FileList(decoding: Array(body), alg: alg)
             let what = Arrived.fileList(list.hash)
             try asAsked(what, "a file's list")
             guard let slot = files[list.hash] else {
@@ -720,7 +726,7 @@ public final class Intake {
             return Accepted(what: what, kept: true)
         case FrameTag.chunk:
             _ = try recorded()
-            let (hash, kept) = try withSlots { try takeChunk(store, $0, frame[...], expected) }
+            let (hash, kept) = try withSlots { try takeChunk(store, alg, $0, frame[...], expected) }
             if let at = kept {
                 wantedChunks.remove(at)
             }
@@ -768,6 +774,7 @@ public final class Intake {
             throw ScionicError.invariant("chunk frames came without what each has to be")
         }
         let store = self.store
+        let alg = root.alg
         let lent = Unchecked((frames: frames, expected: expected))
         let dealer = Dealer(count: frames.count)
         let taken = Shared([Result<(hash: Hash, kept: Place?), any Error>?](repeating: nil, count: frames.count))
@@ -776,7 +783,7 @@ public final class Intake {
                 // Every frame is taken, whatever became of the one before it.
                 while let index = dealer.take() {
                     let frame = lent.value.frames[index]
-                    let result = Result { try takeChunk(store, slots, frame, lent.value.expected[index]) }
+                    let result = Result { try takeChunk(store, alg, slots, frame, lent.value.expected[index]) }
                     taken.with { $0[index] = result }
                 }
             }
@@ -951,6 +958,7 @@ public final class Intake {
 /// lock before it is kept, so that two frames of one chunk keep it once.
 private func takeChunk(
     _ store: any Store,
+    _ alg: HashAlg,
     _ slots: Shared<[Hash: ChunkSlot]>,
     _ frame: ArraySlice<UInt8>,
     _ expected: Arrived?
@@ -962,7 +970,7 @@ private func takeChunk(
     guard !body.isEmpty, body.count <= Scionic.maxChunkBytes else {
         throw invalid("a chunk does not hold 1 byte to 8 MiB")
     }
-    let hash = Hash.of(body)
+    let hash = Hash.of(alg, body)
     if let expected, expected != .chunk(hash) {
         throw ScionicError.notWanted(what: "a chunk")
     }
