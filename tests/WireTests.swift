@@ -48,7 +48,11 @@ final class WireTests: XCTestCase {
             let hash = Hash.of(alg, bytes("x"))
             let tagged = [alg.rawValue] + hash.bytes
             func ranged(_ tag: UInt8, _ start: UInt64, _ count: UInt32) throws -> Request {
-                try Request(decoding: [tag] + tagged + u64be(start) + u32be(count))
+                var data: [UInt8] = [tag]
+                data += tagged
+                data += u64be(start)
+                data += u32be(count)
+                return try Request(decoding: data)
             }
             for tag: UInt8 in [0x32, 0x35, 0x37] {
                 XCTAssertNoThrow(try ranged(tag, 0, 1))
@@ -56,14 +60,22 @@ final class WireTests: XCTestCase {
                 XCTAssertThrowsError(try ranged(tag, Scionic.maxListItems, 1))
             }
             func named(_ name: [UInt8]) throws -> Request {
-                try Request(decoding: [0x33] + tagged + u16be(UInt16(name.count)) + name)
+                var data: [UInt8] = [0x33]
+                data += tagged
+                data += u16be(UInt16(name.count))
+                data += name
+                return try Request(decoding: data)
             }
             XCTAssertNoThrow(try named(bytes("a")))
             for name: [UInt8] in [[], bytes("."), bytes(".."), bytes("a/b"), bytes("a") + [0], [0xFF]] {
                 XCTAssertThrowsError(try named(name), "\(alg) \(name)")
             }
             func stretch(_ offset: UInt64, _ length: UInt64) throws -> Request {
-                try Request(decoding: [0x36] + tagged + u64be(offset) + u64be(length))
+                var data: [UInt8] = [0x36]
+                data += tagged
+                data += u64be(offset)
+                data += u64be(length)
+                return try Request(decoding: data)
             }
             XCTAssertNoThrow(try stretch(0, 1))
             XCTAssertThrowsError(try stretch(0, 0))

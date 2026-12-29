@@ -24,7 +24,13 @@ final class FormatTests: XCTestCase {
 
     /// An entry's bytes, written by hand.
     private func entryBytes(_ kind: UInt8, _ size: UInt64, _ hash: Hash, _ name: [UInt8], _ extra: [UInt8]) -> [UInt8] {
-        [kind] + u64be(size) + hash.bytes + u16be(UInt16(name.count)) + name + extra
+        var out: [UInt8] = [kind]
+        out += u64be(size)
+        out += hash.bytes
+        out += u16be(UInt16(name.count))
+        out += name
+        out += extra
+        return out
     }
 
     private let noExtra: [UInt8] = [0, 0]
@@ -327,7 +333,11 @@ final class FormatTests: XCTestCase {
             // A record that does not say how its tree was chunked is no record.
             let prefix = alg.recordFixedBytes
             XCTAssertThrowsError(try Record(decoding: Array(encoded[..<prefix]) + noExtra))
-            let unknown = Array(encoded[..<prefix]) + [0, 1, 0, 8] + bytes("chunking") + [0, 8] + bytes("fixed-2m")
+            var unknown = Array(encoded[..<prefix])
+            unknown += [0, 1, 0, 8]
+            unknown += bytes("chunking")
+            unknown += [0, 8]
+            unknown += bytes("fixed-2m")
             XCTAssertThrowsError(try Record(decoding: unknown))
 
             // Totals that no tree can have.
@@ -612,9 +622,16 @@ final class FormatTests: XCTestCase {
             XCTAssertThrowsError(try answer.check(folder: full.target, name: "a"))
             XCTAssertThrowsError(try answer.check(folder: full.target))
             // And a branch that shows nothing of a folder with entries is no branch.
-            XCTAssertThrowsError(try FolderBranch(decoding: [alg.rawValue] + u64be(3) + [UInt8](repeating: 0, count: 8 + 4 + 2)))
-            let carrying = [alg.rawValue] + u64be(0) + [UInt8](repeating: 0, count: 8 + 4) + [0, 1]
-                + [UInt8](repeating: 0, count: alg.digestLen + 8) + [0, 1, UInt8(ascii: "a")]
+            var nonEmpty: [UInt8] = [alg.rawValue]
+            nonEmpty += u64be(3)
+            nonEmpty += [UInt8](repeating: 0, count: 8 + 4 + 2)
+            XCTAssertThrowsError(try FolderBranch(decoding: nonEmpty))
+            var carrying: [UInt8] = [alg.rawValue]
+            carrying += u64be(0)
+            carrying += [UInt8](repeating: 0, count: 8 + 4)
+            carrying += [0, 1]
+            carrying += [UInt8](repeating: 0, count: alg.digestLen + 8)
+            carrying += [0, 1, UInt8(ascii: "a")]
             XCTAssertThrowsError(try FolderBranch(decoding: carrying))
         }
     }

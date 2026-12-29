@@ -57,7 +57,13 @@ enum Oracle {
         }
 
         var bytes: [UInt8] {
-            [kind] + u64be(size) + hash + u16be(UInt16(name.count)) + name + extraBytes(extra)
+            var out: [UInt8] = [kind]
+            out += u64be(size)
+            out += hash
+            out += u16be(UInt16(name.count))
+            out += name
+            out += extraBytes(extra)
+            return out
         }
     }
 
