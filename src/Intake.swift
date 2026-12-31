@@ -139,10 +139,97 @@ struct Mode {
     var allowFixed = false
 }
 
+/// Constant-memory keyed multiset accumulator verifying that a streamed
+/// `SCIONIC\x02` bundle's sorted index matches the exact `(tag, digest,
+/// frameOffset, frameLen)` of every unique first-occurrence frame seen on the
+/// stream.
+struct BundleStreamCheck: Sendable {
+    private let key: [UInt8]
+    private var acc: (UInt64, UInt64, UInt64, UInt64) = (0, 0, 0, 0)
+    private(set) var uniqueFrames: UInt64 = 0
+    var recordFrameLen: UInt32? = nil
+
+    init() {
+        var rng = SystemRandomNumberGenerator()
+        var key = [UInt8](repeating: 0, count: 32)
+        for i in 0..<4 {
+            let word = rng.next()
+            withUnsafeBytes(of: word.littleEndian) { raw in
+                for j in 0..<8 {
+                    key[i * 8 + j] = raw[j]
+                }
+            }
+        }
+        self.key = key
+    }
+
+    private func rowWords(
+        tag: UInt8,
+        digest: UnsafeRawBufferPointer,
+        offset: UInt64,
+        frameLen: UInt32
+    ) -> (UInt64, UInt64, UInt64, UInt64) {
+        let total = 32 + 1 + digest.count + 8 + 4
+        let h = withUnsafeTemporaryAllocation(byteCount: total, alignment: 8) { buffer -> Hash in
+            var out = RawWriter(buffer)
+            out.bytes(key)
+            out.u8(tag)
+            out.bytes(digest)
+            out.u64(offset)
+            out.u32(frameLen)
+            return Hash.of(.sha256, UnsafeRawBufferPointer(buffer))
+        }
+        return h.withUnsafeBytes { b in
+            (
+                UInt64(littleEndian: b.loadUnaligned(fromByteOffset: 0, as: UInt64.self)),
+                UInt64(littleEndian: b.loadUnaligned(fromByteOffset: 8, as: UInt64.self)),
+                UInt64(littleEndian: b.loadUnaligned(fromByteOffset: 16, as: UInt64.self)),
+                UInt64(littleEndian: b.loadUnaligned(fromByteOffset: 24, as: UInt64.self))
+            )
+        }
+    }
+
+    mutating func addFrame(tag: UInt8, digest: UnsafeRawBufferPointer, offset: UInt64, frameLen: UInt32) {
+        let (w0, w1, w2, w3) = rowWords(tag: tag, digest: digest, offset: offset, frameLen: frameLen)
+        var carry: UInt64 = 0
+        func addWord(_ slot: inout UInt64, _ word: UInt64) {
+            let (s1, c1) = slot.addingReportingOverflow(word)
+            let (s2, c2) = s1.addingReportingOverflow(carry)
+            slot = s2
+            carry = (c1 || c2) ? 1 : 0
+        }
+        addWord(&acc.0, w0)
+        addWord(&acc.1, w1)
+        addWord(&acc.2, w2)
+        addWord(&acc.3, w3)
+        uniqueFrames += 1
+    }
+
+    mutating func subIndex(tag: UInt8, digest: UnsafeRawBufferPointer, offset: UInt64, frameLen: UInt32) {
+        let (w0, w1, w2, w3) = rowWords(tag: tag, digest: digest, offset: offset, frameLen: frameLen)
+        var borrow: UInt64 = 0
+        func subWord(_ slot: inout UInt64, _ word: UInt64) {
+            let (d1, b1) = slot.subtractingReportingOverflow(word)
+            let (d2, b2) = d1.subtractingReportingOverflow(borrow)
+            slot = d2
+            borrow = (b1 || b2) ? 1 : 0
+        }
+        subWord(&acc.0, w0)
+        subWord(&acc.1, w1)
+        subWord(&acc.2, w2)
+        subWord(&acc.3, w3)
+    }
+
+    var isBalanced: Bool {
+        acc.0 == 0 && acc.1 == 0 && acc.2 == 0 && acc.3 == 0
+    }
+}
+
 private struct FolderSlot {
     var size: UInt64
     var order: UInt64
     var held: Bool
+    var streamed: Bool
     /// The folders directly inside this one.
     var inside: [Hash]
 }
@@ -151,6 +238,7 @@ private struct FileSlot {
     var size: UInt64
     var order: UInt64
     var held: Bool
+    var streamed: Bool
 }
 
 /// Where a chunk was first listed: the file, by the order it was named in, and
@@ -166,6 +254,7 @@ struct Place: Hashable, Comparable {
 
 private struct ChunkSlot {
     var length: UInt32
+    var streamed: Bool
     /// Where the chunk was first listed, while it is not held.
     var wantedAt: Place?
 }
@@ -236,6 +325,17 @@ public final class Intake {
     private var chunker: StreamChunker?
     /// A step that changes what the intake knows failed half way.
     private var failed = false
+    /// Constant-memory index-to-frame check active during streaming bundle import.
+    private var bundleCheck: BundleStreamCheck?
+
+    func enableBundleCheck() {
+        bundleCheck = BundleStreamCheck()
+    }
+
+    func takeBundleCheck() -> BundleStreamCheck? {
+        defer { bundleCheck = nil }
+        return bundleCheck
+    }
 
     /// Starts taking in the tree with this root. If the store holds the tree's
     /// record, everything else it holds of the tree is found now.
@@ -418,9 +518,9 @@ public final class Intake {
         nextOrder += 1
         switch target.kind {
         case .folder:
-            folders[target.hash] = FolderSlot(size: target.size, order: order, held: false, inside: [])
+            folders[target.hash] = FolderSlot(size: target.size, order: order, held: false, streamed: false, inside: [])
         case .file:
-            files[target.hash] = FileSlot(size: target.size, order: order, held: false)
+            files[target.hash] = FileSlot(size: target.size, order: order, held: false, streamed: false)
             fileByOrder[order] = target.hash
         }
         pending.append(target)
@@ -577,7 +677,7 @@ public final class Intake {
             if let wantedAt {
                 wantedChunks.insert(wantedAt, item.hash)
             }
-            chunks[item.hash] = ChunkSlot(length: item.length, wantedAt: wantedAt)
+            chunks[item.hash] = ChunkSlot(length: item.length, streamed: false, wantedAt: wantedAt)
         }
         if let wrong {
             throw wrong
@@ -692,13 +792,22 @@ public final class Intake {
     /// does not have the size it was given.
     @discardableResult
     public func accept(_ frame: [UInt8]) throws -> Accepted {
-        try accept(frame, expected: nil)
+        try accept(frame, expected: nil, frameOffset: nil)
+    }
+
+    @discardableResult
+    func acceptAt(_ frame: [UInt8], offset: UInt64) throws -> Accepted {
+        try accept(frame, expected: nil, frameOffset: offset)
     }
 
     /// Takes one frame, which has to be exactly `expected`: the answer to what
     /// was asked. Anything else is refused, and nothing of it is kept.
     @discardableResult
     public func accept(_ frame: [UInt8], expected: Arrived?) throws -> Accepted {
+        try accept(frame, expected: expected, frameOffset: nil)
+    }
+
+    private func accept(_ frame: [UInt8], expected: Arrived?, frameOffset: UInt64?) throws -> Accepted {
         if failed {
             throw ScionicError.intakeFailed
         }
@@ -719,17 +828,27 @@ public final class Intake {
             guard Root.of(alg: alg, record: frame) == root else {
                 throw ScionicError.hashMismatch(what: "a record")
             }
+            let kept: Bool
             if record != nil {
-                return Accepted(what: what, kept: false)
+                kept = false
+            } else {
+                let decoded = try Record(decoding: frame)
+                guard decoded.alg == alg else {
+                    throw invalid("a record uses another hash algorithm than its root")
+                }
+                try checkChunkingAllowed(decoded.chunking)
+                try store.put(.record, root.hash, frame)
+                try taking { try $0.begin(decoded) }
+                kept = true
             }
-            let decoded = try Record(decoding: frame)
-            guard decoded.alg == alg else {
-                throw invalid("a record uses another hash algorithm than its root")
+            if let offset = frameOffset, bundleCheck != nil, bundleCheck?.recordFrameLen == nil {
+                let frameLen = UInt32(frame.count)
+                bundleCheck?.recordFrameLen = frameLen
+                root.hash.withUnsafeBytes { digest in
+                    bundleCheck?.addFrame(tag: FrameTag.record, digest: digest, offset: offset, frameLen: frameLen)
+                }
             }
-            try checkChunkingAllowed(decoded.chunking)
-            try store.put(.record, root.hash, frame)
-            try taking { try $0.begin(decoded) }
-            return Accepted(what: what, kept: true)
+            return Accepted(what: what, kept: kept)
         case FrameTag.folderList:
             _ = try recorded()
             let list = try FolderList(decoding: Array(body), alg: alg)
@@ -738,19 +857,32 @@ public final class Intake {
             guard let slot = folders[list.hash] else {
                 throw ScionicError.notWanted(what: "a folder's list")
             }
+            let kept: Bool
             if slot.held {
-                return Accepted(what: what, kept: false)
+                kept = false
+            } else {
+                guard slot.size == list.size else {
+                    throw ScionicError.sizeMismatch(what: "a folder", expected: slot.size, actual: list.size)
+                }
+                // The list is kept only once all it says has passed.
+                try taking { intake in
+                    try intake.admitFolder(list)
+                    try intake.store.put(.folderList, list.hash, body)
+                    try intake.drain()
+                }
+                kept = true
             }
-            guard slot.size == list.size else {
-                throw ScionicError.sizeMismatch(what: "a folder", expected: slot.size, actual: list.size)
+            if let offset = frameOffset, var updated = folders[list.hash], !updated.streamed {
+                updated.streamed = true
+                folders[list.hash] = updated
+                if bundleCheck != nil {
+                    let frameLen = UInt32(frame.count)
+                    list.hash.withUnsafeBytes { digest in
+                        bundleCheck?.addFrame(tag: FrameTag.folderList, digest: digest, offset: offset, frameLen: frameLen)
+                    }
+                }
             }
-            // The list is kept only once all it says has passed.
-            try taking { intake in
-                try intake.admitFolder(list)
-                try intake.store.put(.folderList, list.hash, body)
-                try intake.drain()
-            }
-            return Accepted(what: what, kept: true)
+            return Accepted(what: what, kept: kept)
         case FrameTag.fileList:
             _ = try recorded()
             let list = try FileList(decoding: Array(body), alg: alg)
@@ -759,23 +891,46 @@ public final class Intake {
             guard let slot = files[list.hash] else {
                 throw ScionicError.notWanted(what: "a file's list")
             }
+            let kept: Bool
             if slot.held {
-                return Accepted(what: what, kept: false)
+                kept = false
+            } else {
+                guard slot.size == list.size else {
+                    throw ScionicError.sizeMismatch(what: "a file", expected: slot.size, actual: list.size)
+                }
+                // The list is kept only once all it says has passed.
+                try taking { intake in
+                    try intake.admitFile(list)
+                    try intake.store.put(.fileList, list.hash, body)
+                }
+                kept = true
             }
-            guard slot.size == list.size else {
-                throw ScionicError.sizeMismatch(what: "a file", expected: slot.size, actual: list.size)
+            if let offset = frameOffset, var updated = files[list.hash], !updated.streamed {
+                updated.streamed = true
+                files[list.hash] = updated
+                if bundleCheck != nil {
+                    let frameLen = UInt32(frame.count)
+                    list.hash.withUnsafeBytes { digest in
+                        bundleCheck?.addFrame(tag: FrameTag.fileList, digest: digest, offset: offset, frameLen: frameLen)
+                    }
+                }
             }
-            // The list is kept only once all it says has passed.
-            try taking { intake in
-                try intake.admitFile(list)
-                try intake.store.put(.fileList, list.hash, body)
-            }
-            return Accepted(what: what, kept: true)
+            return Accepted(what: what, kept: kept)
         case FrameTag.chunk:
             _ = try recorded()
             let (hash, kept) = try withSlots { try takeChunk(store, alg, $0, frame[...], expected) }
             if let at = kept {
                 wantedChunks.remove(at)
+            }
+            if let offset = frameOffset, var updated = chunks[hash], !updated.streamed {
+                updated.streamed = true
+                chunks[hash] = updated
+                if bundleCheck != nil {
+                    let frameLen = UInt32(frame.count)
+                    hash.withUnsafeBytes { digest in
+                        bundleCheck?.addFrame(tag: FrameTag.chunk, digest: digest, offset: offset, frameLen: frameLen)
+                    }
+                }
             }
             return Accepted(what: .chunk(hash), kept: kept != nil)
         default:
@@ -809,7 +964,7 @@ public final class Intake {
     /// error is that of the first frame, in their order, that is refused or
     /// cannot be kept. A frame after it may have been kept, as it would have
     /// been had it come first.
-    func acceptChunks(_ frames: [ArraySlice<UInt8>], _ expected: [Arrived?], workers: Int) throws {
+    func acceptChunks(_ frames: [ArraySlice<UInt8>], _ expected: [Arrived?], _ offsets: [UInt64], workers: Int) throws {
         if failed {
             throw ScionicError.intakeFailed
         }
@@ -817,7 +972,7 @@ public final class Intake {
             return
         }
         _ = try recorded()
-        guard expected.count == frames.count else {
+        guard expected.count == frames.count, offsets.count == frames.count else {
             throw ScionicError.invariant("chunk frames came without what each has to be")
         }
         let store = self.store
@@ -836,11 +991,21 @@ public final class Intake {
             }
         }
         var first: (any Error)?
-        for result in taken.with({ $0 }) {
+        let trackBundle = bundleCheck != nil
+        for (index, result) in taken.with({ $0 }).enumerated() {
             switch result {
-            case let .success((_, kept))?:
+            case let .success((hash, kept))?:
                 if let at = kept {
                     wantedChunks.remove(at)
+                }
+                if trackBundle && first == nil, var slot = chunks[hash], !slot.streamed {
+                    slot.streamed = true
+                    chunks[hash] = slot
+                    let frameLen = UInt32(frames[index].count)
+                    let offset = offsets[index]
+                    hash.withUnsafeBytes { digest in
+                        bundleCheck?.addFrame(tag: FrameTag.chunk, digest: digest, offset: offset, frameLen: frameLen)
+                    }
                 }
             case let .failure(error)?:
                 first = first ?? error
@@ -1075,6 +1240,7 @@ final class ChunkFrames {
     /// Where each frame that is held ends in `memory`.
     private var ends: [Int] = []
     private var expected: [Arrived?] = []
+    private var offsets: [UInt64] = []
     private let cores = processorCount()
 
     /// How many bytes the frames that are held take.
@@ -1133,8 +1299,13 @@ final class ChunkFrames {
     /// Holds the frame that was read last. It has to be `expected`, when that
     /// is given.
     func hold(_ expected: Arrived?) {
+        holdAt(expected, offset: 0)
+    }
+
+    func holdAt(_ expected: Arrived?, offset: UInt64) {
         ends.append(memory.count)
         self.expected.append(expected)
+        offsets.append(offset)
     }
 
     /// Holds a copy of `frame`, which is lent for the call only.
@@ -1161,13 +1332,14 @@ final class ChunkFrames {
             memory.removeAll(keepingCapacity: true)
             ends.removeAll(keepingCapacity: true)
             expected.removeAll(keepingCapacity: true)
+            offsets.removeAll(keepingCapacity: true)
         }
         var start = 0
         let frames = ends.map { end -> ArraySlice<UInt8> in
             defer { start = end }
             return memory[start..<end]
         }
-        try intake.acceptChunks(frames, expected, workers: min(cores, heldBytes / chunkBytesByEach + 1))
+        try intake.acceptChunks(frames, expected, offsets, workers: min(cores, heldBytes / chunkBytesByEach + 1))
     }
 }
 
@@ -1226,9 +1398,9 @@ final class TakingIn {
         held.nextFrameLength
     }
 
-    /// Holds the frame that was read last, as `ChunkFrames.hold` does.
-    func hold(_ expected: Arrived?) throws {
-        held.hold(expected)
+    /// Holds the frame that was read last at `offset`, as `ChunkFrames.holdAt` does.
+    func holdAt(_ expected: Arrived?, offset: UInt64) throws {
+        held.holdAt(expected, offset: offset)
         try handOverWhenFull()
     }
 

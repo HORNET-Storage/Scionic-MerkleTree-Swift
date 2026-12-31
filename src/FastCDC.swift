@@ -4,7 +4,7 @@
 //   Use this by default so files deduplicate uniformly across the network.
 // * `fastcdc-256k-v1` (backup for poor or constrained connections): 64 KiB
 //   min, 256 KiB target, 2 MiB max. Shares the exact same frozen gear table as
-//   `fastcdc-v1` with sizes and masks scaled down by 8x.
+//   `fastcdc-v1` with `MIN` and `TARGET` 8x smaller and `MAX` 4x smaller.
 //
 // Chunking at a fixed size (`Chunking.fixed`) is there for tests. A tree says
 // in its record which profile it used, and every file in it is held to that
@@ -547,8 +547,12 @@ public struct Chunking: Hashable, Sendable, Codable, CustomStringConvertible {
     /// Backup content-defined chunking (`fastcdc-256k-v1`) for poor or
     /// constrained connections: chunks of more than 64 KiB, about 256 KiB on
     /// average, and 2 MiB at most. Uses the exact same frozen gear table as
-    /// `.fastCDCv1`. Keep `.fastCDCv1` as the default whenever bandwidth allows
-    /// so files deduplicate uniformly.
+    /// `.fastCDCv1`. Prefer `.fastCDCv1` unless smaller chunks are explicitly
+    /// needed for poor-bandwidth transport: trees built with this profile
+    /// usually cut multi-chunk files differently from `fastcdc-v1`, reducing
+    /// chunk deduplication across the network (single-chunk files up to 64 KiB
+    /// and identical tail chunks still share chunk hashes under the same hash
+    /// algorithm).
     public static let fastCDC256kV1 = Chunking(mode: .fastCDC256kV1)
 
     /// Every chunk but a file's last holds exactly `size` bytes, of 1 byte to

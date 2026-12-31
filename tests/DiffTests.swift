@@ -158,4 +158,86 @@ final class DiffTests: XCTestCase {
         assertFails(try diff(store, old: old256, new: old512), "invalidData")
         assertFails(try diff(store, old: old512, new: old256), "invalidData")
     }
+
+    func testDiffRejectsMismatchedFolderSizeWithoutExponentialBlowup() throws {
+        let store = MemoryStore()
+        let builder = Builder(store: store, chunking: smallChunks())
+        let file = try builder.file(bytes: bytes("hello"))
+        let leaf = try builder.folder([Entry(name: "f", target: file)])
+        var oldCur = leaf
+        for _ in 0..<24 {
+            oldCur = try builder.folder([
+                Entry(name: "a", target: oldCur),
+                Entry(name: "b", target: oldCur),
+            ])
+        }
+        let oldRoot = try builder.finish(top: oldCur)
+
+        // Forge an unverified second tree whose inner folder claims size + 1 for the same hash.
+        let lyingLeaf = Target(kind: .folder, hash: leaf.hash, size: leaf.size + 1)
+        var newCur = lyingLeaf
+        for _ in 0..<24 {
+            let list = try FolderList(alg: .sha256, entries: [
+                Entry(name: "a", target: newCur),
+                Entry(name: "b", target: newCur),
+            ])
+            try store.put(.folderList, list.hash, list.encode())
+            newCur = list.target
+        }
+        let forgedRecord = try Record(top: newCur, totals: Totals(), chunking: smallChunks()).encode()
+        let newRoot = Root.of(alg: .sha256, record: forgedRecord)
+        try store.put(.record, newRoot.hash, forgedRecord)
+
+        // Must reject on the mismatched size immediately instead of recursing 2^24 times.
+        assertFails(try diff(store, old: oldRoot, new: newRoot, most: 10), "sizeMismatch")
+    }
+
+    func testDiffBoundsChangeBytesAndMemoizesRepeatedFolderPairs() throws {
+        let store = MemoryStore()
+        let builder = Builder(store: store, chunking: smallChunks())
+        let f1 = try builder.file(bytes: bytes("v1"))
+        let f2 = try builder.file(bytes: bytes("v2"))
+        var bigExtra = ExtraData()
+        for i in 0..<30 {
+            try bigExtra.insert("k" + padded(i, 2), [UInt8](repeating: UInt8(ascii: "x"), count: 1000))
+        }
+        // 1 changed entry with ~30 KB extra data (~60 KB per .changed).
+        let oldLeaf = try builder.folder([Entry(name: "item", target: f1, extra: bigExtra)])
+        let newLeaf = try builder.folder([Entry(name: "item", target: f2, extra: bigExtra)])
+        var oldCur = oldLeaf
+        var newCur = newLeaf
+        // 2^12 = 4,096 places -> 4,096 * 60 KB = ~240 MB > 64 MiB byte cap.
+        for _ in 0..<12 {
+            oldCur = try builder.folder([
+                Entry(name: "a", target: oldCur),
+                Entry(name: "b", target: oldCur),
+            ])
+            newCur = try builder.folder([
+                Entry(name: "a", target: newCur),
+                Entry(name: "b", target: newCur),
+            ])
+        }
+        let oldRoot = try Builder(store: store, chunking: smallChunks()).finish(top: oldCur)
+        let newRoot = try Builder(store: store, chunking: smallChunks()).finish(top: newCur)
+
+        // Small count limit succeeds cleanly with memoization.
+        var smallOld = oldLeaf
+        var smallNew = newLeaf
+        for _ in 0..<4 {
+            smallOld = try builder.folder([
+                Entry(name: "a", target: smallOld),
+                Entry(name: "b", target: smallOld),
+            ])
+            smallNew = try builder.folder([
+                Entry(name: "a", target: smallNew),
+                Entry(name: "b", target: smallNew),
+            ])
+        }
+        let sOld = try Builder(store: store, chunking: smallChunks()).finish(top: smallOld)
+        let sNew = try Builder(store: store, chunking: smallChunks()).finish(top: smallNew)
+        XCTAssertEqual(try diff(store, old: sOld, new: sNew, most: 100).count, 16)
+
+        // Byte cap triggers before RAM can explode, even when count limit is 1_000_000.
+        assertFails(try diff(store, old: oldRoot, new: newRoot), "limitExceeded")
+    }
 }

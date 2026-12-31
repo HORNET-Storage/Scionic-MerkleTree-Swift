@@ -17,7 +17,7 @@ import Foundation
 import XCTest
 @testable import ScionicMerkleTree
 
-private let vectorsManifestSHA256 = "ac5760b7e4dc7f48f14709230684c1bc69d7b82b6905325b160e8016093bdbfb"
+private let vectorsManifestSHA256 = "5722a102a1f7df99e1e70ccc6288681741db984e59ed4204613c9811f37f1347"
 private let fastcdcManifestSHA256 = "7624a7eb87315adc6920aac0cec2155ed7e28b3271396c6ad242312ee6b1abc5"
 private let fastcdc256kManifestSHA256 = "c86253aa89898f3a80d27c0fc20761f625c8c9256dc545b643ef7106402e295a"
 
@@ -125,10 +125,11 @@ struct VectorRefused: Decodable {
     let against: VectorTarget?
     let name: String?
     let text: String?
+    let root: String?
 
     enum CodingKeys: String, CodingKey {
         case kind = "as"
-        case what, bytes, alg, chunking, against, name, text
+        case what, bytes, alg, chunking, against, name, text, root
     }
 }
 
@@ -182,9 +183,9 @@ private let vectorsShape = Shape.object([
     "refused": .array(.object(
         [
             "as": .value, "what": .value, "bytes": .value, "alg": .value, "chunking": .value, "against": targetShape,
-            "name": .value, "text": .value,
+            "name": .value, "text": .value, "root": .value,
         ],
-        optional: ["bytes", "alg", "chunking", "against", "name", "text"]
+        optional: ["bytes", "alg", "chunking", "against", "name", "text", "root"]
     )),
 ])
 
@@ -640,7 +641,7 @@ final class VectorsTests: XCTestCase {
 
     func testEverythingTheSharedVectorsSayMustBeRefusedIsRefused() throws {
         let manifest = try readVectors()
-        XCTAssertGreaterThanOrEqual(manifest.refused.count, 110, "the manifest lists too few inputs that must be refused")
+        XCTAssertGreaterThanOrEqual(manifest.refused.count, 128, "the manifest lists too few inputs that must be refused")
         var kinds: [String: Int] = [:]
         for forged in manifest.refused {
             kinds[forged.kind, default: 0] += 1
@@ -651,6 +652,7 @@ final class VectorsTests: XCTestCase {
             let alg = try forged.alg.map(algOf)
             let against = try forged.against.map(targetOf)
             let chunking = try forged.chunking.map { try Chunking(tag: Array($0.utf8)) }
+            let bundleRoot = try forged.root.map { try Root(text: $0) }
             func needed<Value>(_ value: Value?) throws -> Value {
                 guard let value else {
                     throw TestFailure("\(label): the manifest leaves out what this needs")
@@ -669,6 +671,9 @@ final class VectorsTests: XCTestCase {
                 XCTAssertNoThrow(try FileList(decoding: content, alg: listAlg), "\(label): the list does not read")
             case "root":
                 _ = try needed(forged.text)
+            case "bundle":
+                _ = try needed(bundleRoot)
+                _ = try needed(forged.chunking)
             default:
                 break
             }
@@ -694,6 +699,11 @@ final class VectorsTests: XCTestCase {
                     _ = try Frame(decoding: content)
                 case "root":
                     _ = try Root(text: forged.text!)
+                case "bundle":
+                    let opts = forged.chunking!.hasPrefix("fixed-")
+                        ? IntakeOptions(allowFixedChunking: true)
+                        : IntakeOptions()
+                    _ = try importBundle(MemoryStore(), bundleRoot!, from: BytesSource(content), options: opts)
                 default:
                     XCTFail("the manifest offers something as \(forged.kind), which these tests do not know")
                     continue
@@ -705,7 +715,11 @@ final class VectorsTests: XCTestCase {
                 // Refused, as it must be.
             }
         }
-        for kind in ["record", "file-list", "file-list-chunking", "folder-list", "file-branch", "folder-branch", "folder-name", "request", "frame", "root"] {
+        for kind in [
+            "record", "file-list", "file-list-chunking", "folder-list",
+            "file-branch", "folder-branch", "folder-name", "request",
+            "frame", "root", "bundle",
+        ] {
             XCTAssertGreaterThan(kinds[kind] ?? 0, 0, "the manifest offers nothing as \(kind)")
         }
     }

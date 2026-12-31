@@ -630,19 +630,35 @@ public func fetchFile(
 
     // 3. Fetch missing chunks in pipelined contiguous ranges, verifying every
     //    chunk against the verified FileList before storing it.
-    while !missing.isEmpty {
+    //    `retry` stores leftover items from partial answers in reverse order so
+    //    the lowest chunk index is at `retry.last` (O(1) pop-front and prepend).
+    var head = 0
+    var retry: [(index: UInt64, item: ChunkRef)] = []
+    while !retry.isEmpty || head < missing.count {
         var runs: [(start: UInt64, items: [ChunkRef])] = []
-        var cursor = 0
-        while cursor < missing.count && runs.count < requestsPerRound {
-            let (start, firstItem) = missing[cursor]
+        while runs.count < requestsPerRound {
+            let first: (index: UInt64, item: ChunkRef)
+            if let pair = retry.popLast() {
+                first = pair
+            } else if head < missing.count {
+                first = missing[head]
+                head += 1
+            } else {
+                break
+            }
+            let (start, firstItem) = first
             var items = [firstItem]
-            cursor += 1
-            while cursor < missing.count
-                && items.count < Int(fileChunksPerRequest)
-                && missing[cursor].index == start + UInt64(items.count)
-            {
-                items.append(missing[cursor].item)
-                cursor += 1
+            while items.count < Int(fileChunksPerRequest) {
+                let want = start + UInt64(items.count)
+                if let next = retry.last, next.index == want {
+                    _ = retry.popLast()
+                    items.append(next.item)
+                } else if retry.isEmpty && head < missing.count && missing[head].index == want {
+                    items.append(missing[head].item)
+                    head += 1
+                } else {
+                    break
+                }
             }
             runs.append((start, items))
         }
@@ -688,7 +704,7 @@ public func fetchFile(
             throw peerError("does not hold what the file needs")
         }
 
-        var nextMissing: [(index: UInt64, item: ChunkRef)] = []
+        var leftovers: [(index: UInt64, item: ChunkRef)] = []
         for (place, (start, items)) in runs.enumerated() {
             let got = taken[place]
             if got < items.count {
@@ -696,14 +712,13 @@ public func fetchFile(
                     throw peerError("does not hold what the file needs")
                 }
                 for offset in got..<items.count {
-                    nextMissing.append((start + UInt64(offset), items[offset]))
+                    leftovers.append((start + UInt64(offset), items[offset]))
                 }
             }
         }
-        if cursor < missing.count {
-            nextMissing.append(contentsOf: missing[cursor...])
+        if !leftovers.isEmpty {
+            retry.append(contentsOf: leftovers.reversed())
         }
-        missing = nextMissing
     }
 
     return list
@@ -931,14 +946,15 @@ public final class Remote {
 
 // MARK: - Bundles
 
-/// Writes a whole tree to `sink` as one stream: the `SCIONIC\x02` header, the
-/// record, every list and chunk once (each after what names it), a zero-length
-/// end-of-frames sentinel, a sorted fixed-width lookup index, and a 28-byte
-/// `SCIONIDX` trailer.
+/// Writes a whole tree to `sink` as one deterministic stream: the `SCIONIC\x02`
+/// header, the record, every list and chunk once (in preorder depth-first
+/// parent-first order), a zero-length end-of-frames sentinel, a sorted
+/// fixed-width lookup index, and a 28-byte `SCIONIDX` trailer, then flushes
+/// `sink`.
 ///
 /// `importBundle` streams and verifies the bundle sequentially without seeking;
 /// `BundleStore` seeks directly into the sorted index for O(log N) random-access
-/// reads without unpacking.
+/// reads per lookup without unpacking.
 public func exportBundle(_ store: any Store, _ root: Root, to sink: any ByteSink) throws {
     let alg = root.alg
     let record = try recordOf(store, root)
@@ -1067,8 +1083,11 @@ public func exportBundle(_ store: any Store, _ root: Root, to sink: any ByteSink
 /// Reads a bundle that `exportBundle` wrote, and takes the tree with this root
 /// from it into a store. Every frame goes through the same checks as a frame
 /// from a peer, and the index and trailer are verified in a single sequential
-/// pass without seeking. A frame for something the store holds already is
-/// passed over. A frame that nothing in the tree names is an error.
+/// pass without seeking (including full constant-memory verification that every
+/// index row matches the streamed frames). A frame for something the store
+/// holds already is passed over. A frame that nothing in the tree names is an
+/// error. A refused import may leave valid objects verified before the failure
+/// in the store.
 @discardableResult
 public func importBundle(_ store: any Store, _ root: Root, from source: any ByteSource, options: IntakeOptions = IntakeOptions()) throws -> Summary {
     var magic = [UInt8](repeating: 0, count: Scionic.bundleMagic.count)
@@ -1082,6 +1101,7 @@ public func importBundle(_ store: any Store, _ root: Root, from source: any Byte
         throw notABundle
     }
     let intake = try Intake(store: store, root: root, options: options)
+    intake.enableBundleCheck()
     // Chunks that come one after another are held, and taken in together by
     // several threads while the next ones are read, once the record is in.
     // Each frame is read after the chunk frames that are held, and one more
@@ -1098,6 +1118,7 @@ public func importBundle(_ store: any Store, _ root: Root, from source: any Byte
         reading: while true {
             switch try taking.readNext(source, limit: limit) {
             case .frame:
+                let frameOffset = offset
                 let frameLen = UInt64(taking.nextFrameLength)
                 let (nextOffset, overflow) = offset.addingReportingOverflow(4 + frameLen)
                 if overflow {
@@ -1106,13 +1127,13 @@ public func importBundle(_ store: any Store, _ root: Root, from source: any Byte
                 offset = nextOffset
                 framesSeen += 1
                 if recorded && taking.nextIsChunk {
-                    try taking.hold(nil)
+                    try taking.holdAt(nil, offset: frameOffset)
                 } else {
                     // The frame is taken out first, and what came before it is taken
                     // in before it.
                     taking.takeNext(&frame)
                     let intake = try taking.settled()
-                    _ = try intake.accept(frame)
+                    _ = try intake.acceptAt(frame, offset: frameOffset)
                     limit = intake.frameLimit
                     recorded = intake.record != nil
                 }
@@ -1127,8 +1148,18 @@ public func importBundle(_ store: any Store, _ root: Root, from source: any Byte
     // one given.
     try taking.finish()
     try read.get()
+    guard var bundleCheck = intake.takeBundleCheck() else {
+        throw ScionicError.invariant("bundle stream check missing after import")
+    }
     let summary = try intake.finish()
-    try verifyStreamBundleFooter(source, root: root, summary: summary, framesEnd: offset, framesSeen: framesSeen)
+    try verifyStreamBundleFooter(
+        source,
+        root: root,
+        summary: summary,
+        framesEnd: offset,
+        framesSeen: framesSeen,
+        bundleCheck: &bundleCheck
+    )
     return summary
 }
 
@@ -1142,13 +1173,15 @@ private func readBundleExact(_ source: any ByteSource, _ buf: inout [UInt8]) thr
 }
 
 /// Validates the sorted bundle index and 28-byte trailer in O(1) memory on a
-/// streaming reader positioned immediately after the `0u32` sentinel.
+/// streaming reader positioned immediately after the `0u32` sentinel, proving
+/// that every index entry matches the streamed frames.
 private func verifyStreamBundleFooter(
     _ source: any ByteSource,
     root: Root,
     summary: Summary,
     framesEnd: UInt64,
-    framesSeen: UInt64
+    framesSeen: UInt64,
+    bundleCheck: inout BundleStreamCheck
 ) throws {
     let alg = root.alg
     let dlen = alg.digestLen
@@ -1169,7 +1202,9 @@ private func verifyStreamBundleFooter(
         | UInt64(countBytes[5]) << 16
         | UInt64(countBytes[6]) << 8
         | UInt64(countBytes[7])
-    guard entryCount == expectedEntries, entryCount <= framesSeen else {
+    guard entryCount == expectedEntries,
+          entryCount <= framesSeen,
+          bundleCheck.uniqueFrames == expectedEntries else {
         throw invalid("a bundle index entry count does not match the tree")
     }
 
@@ -1200,6 +1235,7 @@ private func verifyStreamBundleFooter(
         if idx == 0 {
             guard tag == FrameTag.record,
                   frameOffset == UInt64(Scionic.bundleMagic.count),
+                  frameLen == bundleCheck.recordFrameLen,
                   digest == rootDigest else {
                 throw invalid("a bundle index must begin with the tree record at offset 8")
             }
@@ -1211,8 +1247,19 @@ private func verifyStreamBundleFooter(
                 throw invalid("a bundle index is not strictly sorted by kind and digest")
             }
         }
+        raw.withUnsafeBytes { rawBuf in
+            bundleCheck.subIndex(
+                tag: tag,
+                digest: UnsafeRawBufferPointer(rebasing: rawBuf[1..<(1 + dlen)]),
+                offset: frameOffset,
+                frameLen: frameLen
+            )
+        }
         prevTag = tag
         prevDigest = digest
+    }
+    guard bundleCheck.isBalanced else {
+        throw invalid("a bundle index does not match its frames")
     }
 
     var trailer = [UInt8](repeating: 0, count: Scionic.bundleTrailerBytes)

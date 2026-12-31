@@ -88,6 +88,10 @@ public func readFile(_ store: any Store, _ file: Target, to sink: any ByteSink) 
 }
 
 /// A file's bytes, in memory.
+///
+/// Only call this on a file whose size you already trust or have bounded. For
+/// untrusted files, use `readFile(_:_:maxBytes:)` so a large claimed file size
+/// is rejected before allocating.
 public func readFile(_ store: any Store, _ file: Target) throws -> [UInt8] {
     try readFile(store, file, maxBytes: .max)
 }

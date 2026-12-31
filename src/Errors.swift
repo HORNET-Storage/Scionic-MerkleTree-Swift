@@ -122,11 +122,32 @@ public enum ScionicError: Error, Sendable, CustomStringConvertible {
     }
 }
 
-/// Text as it is shown inside an error: in quotes, and no longer than 120
-/// characters, so that an error never carries a whole input while still showing
-/// a full SHA3-512 root.
+/// Text as it is shown inside an error: in quotes, escaped against control
+/// characters, and no longer than 120 characters, so that an error never
+/// carries a whole input or injects log lines while still showing a full
+/// SHA3-512 root.
 func quoted(_ text: String) -> String {
-    "\"" + String(text.prefix(120)) + "\""
+    var out = "\""
+    for scalar in text.prefix(120).unicodeScalars {
+        switch scalar.value {
+        case 0x5C: // \
+            out += "\\\\"
+        case 0x22: // "
+            out += "\\\""
+        case 0x0A: // \n
+            out += "\\n"
+        case 0x0D: // \r
+            out += "\\r"
+        case 0x09: // \t
+            out += "\\t"
+        case 0x00..<0x20, 0x7F:
+            out += "\\u{\(String(scalar.value, radix: 16))}"
+        default:
+            out.unicodeScalars.append(scalar)
+        }
+    }
+    out += "\""
+    return out
 }
 
 func invalid(_ detail: String) -> ScionicError {

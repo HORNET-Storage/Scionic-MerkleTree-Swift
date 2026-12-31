@@ -354,15 +354,20 @@ public struct Root: Hashable, Comparable, Sendable, Codable, CustomStringConvert
     /// strings for a supported hash algorithm (`sha2-256` or `sha3-512`) are
     /// accepted.
     public init(text: String) throws {
-        let wrong = ScionicError.invalidRoot(String(text.prefix(120)))
+        func wrong() -> ScionicError {
+            if containsASCIINsec1(text) {
+                return .invalidRoot("<redacted nsec>")
+            }
+            return .invalidRoot(String(text.prefix(120)))
+        }
         let count = text.utf8.count
         guard count == 66 || count == 117 else {
-            throw wrong
+            throw wrong()
         }
         guard let decoded = try? bech32DecodeLower(Scionic.rootHRP, text),
               let root = try? Root(bytes: decoded),
               root.text == text else {
-            throw wrong
+            throw wrong()
         }
         self = root
     }
@@ -394,6 +399,35 @@ public struct Root: Hashable, Comparable, Sendable, Codable, CustomStringConvert
 }
 
 // MARK: - Text
+
+/// ASCII case-insensitive check for `"nsec1"` without importing `Foundation`.
+private func containsASCIINsec1(_ text: String) -> Bool {
+    let bytes = Array(text.utf8)
+    let needle: [UInt8] = [
+        UInt8(ascii: "n"), UInt8(ascii: "s"), UInt8(ascii: "e"),
+        UInt8(ascii: "c"), UInt8(ascii: "1"),
+    ]
+    guard bytes.count >= needle.count else {
+        return false
+    }
+    for start in 0...(bytes.count - needle.count) {
+        var matched = true
+        for offset in 0..<needle.count {
+            var b = bytes[start + offset]
+            if b >= UInt8(ascii: "A") && b <= UInt8(ascii: "Z") {
+                b += 32
+            }
+            if b != needle[offset] {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return true
+        }
+    }
+    return false
+}
 
 private let bech32Alphabet: [UInt8] = Array("qpzry9x8gf2tvdw0s3jn54khce6mua7l".utf8)
 private let bech32Gen: [UInt32] = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3]

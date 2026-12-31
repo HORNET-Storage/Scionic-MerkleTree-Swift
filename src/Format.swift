@@ -181,6 +181,16 @@ public struct ExtraData: Hashable, Sendable {
         try with(name, Array(text.utf8))
     }
 
+    /// Rejects any reserved `scionic.*` key. Used when assembling new records
+    /// and entries so decoded metadata carrying future `scionic.*` keys cannot
+    /// be silently written into newly built trees.
+    func checkNoReserved() throws {
+        let prefix = Scionic.reservedExtraPrefix.utf8
+        if values.contains(where: { $0.name.starts(with: prefix) }) {
+            throw invalid("extra data names starting with \"scionic.\" are reserved")
+        }
+    }
+
     public func get(_ name: String) -> [UInt8]? {
         get(bytes: Array(name.utf8))
     }
@@ -346,6 +356,7 @@ public struct Entry: Hashable, Sendable {
     public init(name: String, target: Target, extra: ExtraData = ExtraData()) throws {
         let bytes = Array(name.utf8)
         try checkName(bytes: bytes)
+        try extra.checkNoReserved()
         self.init(checked: bytes, target: target, extra: extra)
     }
 
@@ -355,6 +366,7 @@ public struct Entry: Hashable, Sendable {
             throw invalid("a name is not UTF-8")
         }
         try checkName(bytes: nameBytes)
+        try extra.checkNoReserved()
         self.init(checked: nameBytes, target: target, extra: extra)
     }
 
@@ -1135,6 +1147,7 @@ public struct Record: Hashable, Sendable {
     /// written into the extra data, in place of anything the caller put under
     /// that name.
     public init(top: Target, totals: Totals, chunking: Chunking, extra: ExtraData = ExtraData()) throws {
+        try extra.checkNoReserved()
         var extra = extra
         extra.remove(Scionic.chunkingKey)
         try extra.insert(Scionic.chunkingKey, text: chunking.tag)

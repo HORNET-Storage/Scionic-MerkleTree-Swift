@@ -615,4 +615,126 @@ final class SyncTests: XCTestCase {
         )
         XCTAssertEqual(try soundStore.get(.chunk, soundHash), soundBytes)
     }
+
+    func testStreamingImportRejectsLyingBundleIndexAndExportFlushes() throws {
+        for alg in [HashAlg.sha256, HashAlg.sha3_512] {
+            let source = MemoryStore()
+            let builder = Builder(store: source, chunking: .fastCDC256kV1, hash: alg)
+            let a = try builder.file(bytes: bytes("alpha"))
+            let b = try builder.file(bytes: bytes("bravo"))
+            let top = try builder.folder([
+                Entry(name: "a.txt", target: a),
+                Entry(name: "b.txt", target: b),
+            ])
+            let root = try builder.finish(top: top)
+
+            let sink = BytesSink()
+            try exportBundle(source, root, to: sink)
+            let raw = sink.bytes
+
+            // Valid bundle imports cleanly into both empty and pre-populated stores.
+            let dest = MemoryStore()
+            _ = try importBundle(dest, root, from: BytesSource(raw))
+            _ = try importBundle(dest, root, from: BytesSource(raw))
+
+            let dlen = alg.digestLen
+            let entryWidth = 1 + dlen + 8 + 4
+            let trailerStart = raw.count - Scionic.bundleTrailerBytes
+            let entryCount = Int(raw[(trailerStart + 4)..<(trailerStart + 12)].reduce(UInt64(0)) { $0 << 8 | UInt64($1) })
+            let indexOffset = Int(raw[(trailerStart + 12)..<(trailerStart + 20)].reduce(UInt64(0)) { $0 << 8 | UInt64($1) })
+            XCTAssertGreaterThanOrEqual(entryCount, 5)
+
+            // 1. Entry 0 claims one extra byte of record length (within framesEnd).
+            var badRecLen = raw
+            let lenPos = indexOffset + 1 + dlen + 8
+            let origLen = UInt32(badRecLen[lenPos]) << 24
+                | UInt32(badRecLen[lenPos + 1]) << 16
+                | UInt32(badRecLen[lenPos + 2]) << 8
+                | UInt32(badRecLen[lenPos + 3])
+            badRecLen.replaceSubrange(lenPos..<(lenPos + 4), with: u32be(origLen + 1))
+            assertFails(try importBundle(MemoryStore(), root, from: BytesSource(badRecLen)), "invalidData")
+            assertFails(try importBundle(dest, root, from: BytesSource(badRecLen)), "invalidData")
+
+            // 2. Last two chunk rows swap offsets (stays strictly sorted by key!).
+            var swapped = raw
+            let r1 = indexOffset + (entryCount - 2) * entryWidth + 1 + dlen
+            let r2 = indexOffset + (entryCount - 1) * entryWidth + 1 + dlen
+            let meta1 = Array(swapped[r1..<(r1 + 12)])
+            let meta2 = Array(swapped[r2..<(r2 + 12)])
+            swapped.replaceSubrange(r1..<(r1 + 12), with: meta2)
+            swapped.replaceSubrange(r2..<(r2 + 12), with: meta1)
+            assertFails(try importBundle(MemoryStore(), root, from: BytesSource(swapped)), "invalidData")
+            assertFails(try importBundle(dest, root, from: BytesSource(swapped)), "invalidData")
+
+            // 3. Last index row lies about its digest (replacing with 0xff..ff, still sorted).
+            var badDigest = raw
+            let dPos = indexOffset + (entryCount - 1) * entryWidth + 1
+            badDigest.replaceSubrange(dPos..<(dPos + dlen), with: repeatElement(UInt8(0xff), count: dlen))
+            assertFails(try importBundle(MemoryStore(), root, from: BytesSource(badDigest)), "invalidData")
+            assertFails(try importBundle(dest, root, from: BytesSource(badDigest)), "invalidData")
+
+            // 4. Last index row shifts offset by -1 (still within framesEnd).
+            var badOffset = raw
+            let oPos = indexOffset + (entryCount - 1) * entryWidth + 1 + dlen
+            let origOff = badOffset[oPos..<(oPos + 8)].reduce(UInt64(0)) { $0 << 8 | UInt64($1) }
+            badOffset.replaceSubrange(oPos..<(oPos + 8), with: u64be(origOff - 1))
+            assertFails(try importBundle(MemoryStore(), root, from: BytesSource(badOffset)), "invalidData")
+            assertFails(try importBundle(dest, root, from: BytesSource(badOffset)), "invalidData")
+        }
+
+        // exportBundle must flush its sink and propagate flush errors.
+        struct FlushFailed: Error {}
+        final class FailOnFlushSink: ByteSink {
+            func write(_ bytes: UnsafeRawBufferPointer) throws {}
+            func flush() throws { throw FlushFailed() }
+        }
+        let source = MemoryStore()
+        let builder = Builder(store: source, chunking: .fastCDCv1)
+        let f = try builder.file(bytes: bytes("flush check"))
+        let root = try builder.finish(top: f)
+        assertFails(try exportBundle(source, root, to: FailOnFlushSink()), "stream")
+    }
+
+    func testFetchFileHandlesOneChunkPerReplyInOrder() throws {
+        let source = MemoryStore()
+        let fixed = try Chunking.fixed(16)
+        let builder = Builder(store: source, chunking: fixed)
+        let payload = corpusBytes("slow-peer-file", 16 * 150 + 5)
+        let file = try builder.file(bytes: payload)
+        let list = try fileOf(source, file)
+        XCTAssertEqual(list.count, 151)
+
+        final class OneChunkPeer: Peer {
+            let source: MemoryStore
+            let list: FileList
+            var requests = 0
+
+            init(source: MemoryStore, list: FileList) {
+                self.source = source
+                self.list = list
+            }
+
+            func ask(_ request: [UInt8], limit: Int, onFrame: (UnsafeRawBufferPointer) throws -> Void) throws {
+                requests += 1
+                switch try Request(decoding: request) {
+                case let .file(h):
+                    let raw = try source.get(.fileList, h)!
+                    try fileListFrame(raw).withUnsafeBytes(onFrame)
+                case let .chunks(_, start, _):
+                    let item = list.items[Int(start)]
+                    let raw = try source.get(.chunk, item.hash)!
+                    try chunkFrame(raw).withUnsafeBytes(onFrame)
+                default:
+                    break
+                }
+            }
+        }
+
+        let dest = MemoryStore()
+        let peer = OneChunkPeer(source: source, list: list)
+        let got = try fetchFile(dest, file, chunking: fixed, from: peer, options: fixedIntake)
+        XCTAssertEqual(got.count, 151)
+        XCTAssertEqual(try readFile(dest, file), payload)
+        XCTAssertEqual(peer.requests, 152)
+    }
 }

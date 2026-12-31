@@ -171,6 +171,33 @@ final class HashTests: XCTestCase {
         if case let .invalidRoot(stored)? = assertFails(try Root(text: huge), "invalidRoot") {
             XCTAssertEqual(stored.count, 120)
         }
+
+        // Accidentally pasting a Nostr private key must never echo it into the error text.
+        for fakeNsec in [
+            "nsec1k4fjezmzu47jcg2rqdmzgexl6xvflmtgg3h394lntekatqe5puqssanuuq",
+            "NSEC1K4FJEZMZU47JCG2RQDMZGEXL6XVFLMTGG3H394LNTEKATQE5PUQSSANUUQ",
+        ] {
+            let err = assertFails(try Root(text: fakeNsec), "invalidRoot")
+            let msg = err?.description ?? ""
+            XCTAssertFalse(msg.lowercased().contains("k4fjezmzu"), "secret leaked in error: \(msg)")
+            XCTAssertTrue(msg.contains("<redacted nsec>"), "unexpected error: \(msg)")
+        }
+
+        // Control characters and newlines are escaped in error descriptions.
+        let injected = "bad\nfake log\r\t\"\\end\u{00}\u{1b}\u{7f}"
+        let err = assertFails(try Root(text: injected), "invalidRoot")
+        let msg = err?.description ?? ""
+        XCTAssertFalse(msg.contains("\n"), "raw newline in error: \(msg)")
+        XCTAssertFalse(msg.contains("\r"), "raw CR in error: \(msg)")
+        XCTAssertFalse(msg.contains("\u{00}"), "raw NUL in error: \(msg)")
+        XCTAssertTrue(msg.contains("\\n"), msg)
+        XCTAssertTrue(msg.contains("\\r"), msg)
+        XCTAssertTrue(msg.contains("\\t"), msg)
+        XCTAssertTrue(msg.contains("\\\""), msg)
+        XCTAssertTrue(msg.contains("\\\\"), msg)
+        XCTAssertTrue(msg.contains("\\u{0}"), msg)
+        XCTAssertTrue(msg.contains("\\u{1b}"), msg)
+        XCTAssertTrue(msg.contains("\\u{7f}"), msg)
     }
 
     func testOnlyTheOneSpellingOfASupportedRootIsRead() {
@@ -329,7 +356,7 @@ final class HashTests: XCTestCase {
         for badRoot in ["\"not-a-root\"", "\"bafkreif2pall7dybz7vecqka3zo24irdwabwdi4wc55jznaq75q7eaavvu\"", "42"] {
             XCTAssertThrowsError(try decoder.decode(Root.self, from: Data(badRoot.utf8)), badRoot)
         }
-        for badChunking in ["\"fastcdc-v2\"", "\"fixed-0\"", "\"fixed-016\"", "16"] {
+        for badChunking in ["\"no-such-chunker\"", "\"fixed-0\"", "\"fixed-016\"", "16"] {
             XCTAssertThrowsError(try decoder.decode(Chunking.self, from: Data(badChunking.utf8)), badChunking)
         }
     }

@@ -365,7 +365,7 @@ final class FormatTests: XCTestCase {
             XCTAssertEqual(try Chunking(tag: bytes(chunking.tag)), chunking)
         }
         for tag in [
-            "", "fastcdc-v2", "FASTCDC-V1", "fastcdc-v1 ", "FASTCDC-256K-V1", "fastcdc-256k-v2",
+            "", "no-such-chunker", "FASTCDC-V1", "fastcdc-v1 ", "FASTCDC-256K-V1", "unknown-profile-v99",
             "fixed-", "fixed-0", "fixed-016", "fixed-+16",
             "fixed-16 ", "fixed-2m", "fixed-8388609", "fixed-99999999", "fixed-4294967297",
         ] {
@@ -669,6 +669,15 @@ final class FormatTests: XCTestCase {
         let decoded = try ExtraData.decode(&reader)
         try reader.finish()
         XCTAssertEqual(decoded.text("scionic.future"), "1")
+
+        // Passing decoded `scionic.*` metadata into constructors/builders is refused.
+        let store = MemoryStore()
+        let builder = Builder(store: store, chunking: .fastCDCv1)
+        let top = try builder.folder([])
+        XCTAssertThrowsError(try Entry(name: "child", target: top, extra: decoded))
+        XCTAssertThrowsError(try Entry(nameBytes: bytes("child"), target: top, extra: decoded))
+        XCTAssertThrowsError(try Record(top: top, totals: Totals(), chunking: .fastCDCv1, extra: decoded))
+        XCTAssertThrowsError(try builder.finish(top: top, extra: decoded))
     }
 
     func testChunkingProfilesAndFixedSizeMatchSpecification() throws {

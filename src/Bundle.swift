@@ -5,8 +5,14 @@
 // order (so `importBundle` can stream and verify it without seeking) and ends
 // with a sorted fixed-width lookup index plus a 28-byte trailer. `BundleStore`
 // reads that trailer in O(1) seeks and serves any record, list, or chunk
-// straight out of the bundle in O(log N) seeks without unpacking or loading
-// the index into memory.
+// straight out of the bundle in O(log N) seeks per lookup without unpacking or
+// loading the index into memory.
+//
+// Like any `Store`, low-level `Store.get`, `Store.lend`, and `Store.readInto`
+// calls check frame bounds, kind, and length without re-hashing every returned
+// payload; higher-level readers (`verify`, `lookup`, `readFile`, `Responder`)
+// verify every hash against a trusted root or target. Callers invoking
+// `Store.get` directly on an untrusted bundle must check the hash themselves.
 
 private let maxBundleEntryBytes = 1 + HashAlg.maxDigestBytes + 8 + 4
 
@@ -277,9 +283,15 @@ private func readFramePayload(
 ///
 /// Opening a bundle performs O(1) seeks to validate the magic header, footer
 /// trailer, end-of-frames sentinel, and root record. Subsequent lookups binary
-/// search the sorted fixed-width index in O(log N) seeks with O(1) memory, so
-/// large bundles can be inspected, verified, read by range, or served via
-/// `Responder` without unpacking them first.
+/// search the sorted fixed-width index in O(log N) seeks per lookup with O(1)
+/// memory, so large bundles can be inspected, verified, read by range, or
+/// served via `Responder` without unpacking them first.
+///
+/// Like any `Store`, low-level `get`, `lend`, and `readInto` calls check frame
+/// bounds, kind, and length without re-hashing every returned payload;
+/// higher-level readers (`verify`, `lookup`, `readFile`, `Responder`) verify
+/// every hash against a trusted root or target. Callers invoking `get` directly
+/// on an untrusted bundle must check the hash themselves.
 public final class BundleStore: Store, @unchecked Sendable {
     private let backingLock = Lock()
     private let backing: any BundleBacking
