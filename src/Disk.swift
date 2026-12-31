@@ -200,6 +200,49 @@ final class DiskFile: ByteSource, ByteSink {
         #endif
     }
 
+    func read(at offset: UInt64, into buffer: UnsafeMutableRawBufferPointer) throws -> Int {
+        guard !buffer.isEmpty, let base = buffer.baseAddress else {
+            return 0
+        }
+        #if os(Windows)
+        guard let handle else {
+            throw SystemFailure(kind: .other, code: 0, message: "the file is closed")
+        }
+        guard Int64(exactly: offset) != nil else {
+            throw SystemFailure(kind: .other, code: 0, message: "read offset overflows Int64")
+        }
+        var overlapped = OVERLAPPED()
+        overlapped.Offset = DWORD(truncatingIfNeeded: offset)
+        overlapped.OffsetHigh = DWORD(truncatingIfNeeded: offset >> 32)
+        var read: DWORD = 0
+        let asked = DWORD(min(buffer.count, 1 << 30))
+        if !ReadFile(handle, base, asked, &read, &overlapped) {
+            let code = GetLastError()
+            if code == DWORD(ERROR_HANDLE_EOF) || code == DWORD(ERROR_BROKEN_PIPE) {
+                return 0
+            }
+            throw systemFailure(code)
+        }
+        return Int(read)
+        #else
+        guard fd >= 0 else {
+            throw SystemFailure(kind: .other, code: 0, message: "the file is closed")
+        }
+        guard let pos = off_t(exactly: offset) else {
+            throw SystemFailure(kind: .other, code: 0, message: "read offset overflows off_t")
+        }
+        while true {
+            let count = pread(fd, base, buffer.count, pos)
+            if count >= 0 {
+                return count
+            }
+            if errno != EINTR {
+                throw systemFailure(errno)
+            }
+        }
+        #endif
+    }
+
     func write(_ bytes: UnsafeRawBufferPointer) throws {
         #if os(Windows)
         guard let handle else {

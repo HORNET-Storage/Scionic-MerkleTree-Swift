@@ -737,4 +737,147 @@ final class SyncTests: XCTestCase {
         XCTAssertEqual(try readFile(dest, file), payload)
         XCTAssertEqual(peer.requests, 152)
     }
+
+    func testBundleStoreHandlesManyTinyFilesAcrossBlocksAndParallelVerify() throws {
+        let temp = try TempDir("bundle-many-tiny")
+        for (alg, fileCount) in [
+            (HashAlg.sha256, 1_200),
+            (HashAlg.sha3_512, 400),
+        ] {
+            let source = MemoryStore()
+            let builder = Builder(store: source, chunking: .fastCDCv1, hash: alg)
+            var entries: [Entry] = []
+            entries.reserveCapacity(fileCount)
+            for i in 0..<fileCount {
+                let tag = padded(i, 5)
+                let content = bytes("tiny-file-\(alg.name)-\(tag)-payload")
+                let target = try builder.file(bytes: content)
+                try entries.append(Entry(name: "f\(tag).txt", target: target))
+            }
+            let top = try builder.folder(entries)
+            let root = try builder.finish(top: top)
+
+            let path = temp.join("many-\(alg.name).bundle")
+            let sink = try createFileAt(path)
+            try exportBundle(source, root, to: sink)
+            sink.close()
+
+            // File-backed BundleStore (positioned reads + sharded block cache).
+            let bs = try BundleStore(path: path)
+            defer { bs.close() }
+            XCTAssertGreaterThanOrEqual(bs.entryCount, UInt64(1 + 1 + fileCount * 2))
+            let summary = try verify(bs, root, options: VerifyOptions(workers: 0))
+            XCTAssertEqual(summary.files, UInt64(fileCount))
+
+            // Spot-check random reads, readInto, size, has, and missing keys.
+            for idx in [0, 1, fileCount / 3, fileCount / 2, fileCount - 1] {
+                let tag = padded(idx, 5)
+                let name = "f\(tag).txt"
+                let found = try XCTUnwrap(lookup(bs, root, path: name))
+                let expected = bytes("tiny-file-\(alg.name)-\(tag)-payload")
+                XCTAssertEqual(try readFile(bs, found.target), expected)
+                let chunkHash = Hash.of(alg, expected)
+                XCTAssertEqual(try bs.size(.chunk, chunkHash), UInt64(expected.count))
+                var into = [UInt8](repeating: 0, count: expected.count)
+                let readLen = try into.withUnsafeMutableBytes { dest in
+                    try bs.readInto(.chunk, chunkHash, dest)
+                }
+                XCTAssertEqual(readLen, UInt64(expected.count))
+                XCTAssertEqual(into, expected)
+            }
+            let missing = Hash.of(alg, bytes("definitely-not-in-bundle"))
+            XCTAssertFalse(try bs.has(.chunk, missing))
+            XCTAssertFalse(try bs.has(.fileList, missing))
+            XCTAssertFalse(try bs.has(.folderList, missing))
+            XCTAssertFalse(try bs.has(.record, missing))
+            XCTAssertTrue(try bs.has(.record, root.hash))
+
+            // In-memory BundleStore(bytes:) produces identical results.
+            let raw = try fileBytes(path)
+            let memStore = try BundleStore(bytes: raw)
+            defer { memStore.close() }
+            let memSummary = try verify(memStore, root, options: VerifyOptions(workers: 0))
+            XCTAssertEqual(memSummary, summary)
+        }
+    }
+
+    func testBundleStoreSkewedIndexBinaryFallback() throws {
+        // Construct a synthetic valid SCIONIC\x02 bundle with 600 Chunk entries
+        // whose digests are heavily skewed near 0x0000... (with one at 0xfe...)
+        // so uniform interpolation probes miss and exercise binary fallback
+        // across multiple 8 KiB index blocks.
+        let mem = MemoryStore()
+        let builder = Builder(store: mem, chunking: .fastCDCv1)
+        let empty = try builder.file(bytes: [])
+        let root = try builder.finish(top: empty)
+        let recBytes = try XCTUnwrap(mem.get(.record, root.hash))
+
+        var raw: [UInt8] = []
+        raw.append(contentsOf: Scionic.bundleMagic)
+        let recOff = UInt64(raw.count)
+        let recLen = UInt32(recBytes.count)
+        raw.append(contentsOf: u32be(recLen))
+        raw.append(contentsOf: recBytes)
+
+        let chunkCount: UInt32 = 600
+        var entries: [(tag: UInt8, digest: [UInt8], offset: UInt64, frameLen: UInt32)] = []
+        entries.reserveCapacity(1 + Int(chunkCount))
+        entries.append((FrameTag.record, root.hash.bytes, recOff, recLen))
+
+        for i in 0..<chunkCount {
+            let off = UInt64(raw.count)
+            let payload = u32be(i)
+            let frameLen = UInt32(1 + payload.count)
+            raw.append(contentsOf: u32be(frameLen))
+            raw.append(FrameTag.chunk)
+            raw.append(contentsOf: payload)
+
+            var digest = [UInt8](repeating: 0, count: 32)
+            if i == chunkCount - 1 {
+                digest[0] = 0xfe
+            }
+            let odd = u32be(i * 2 + 1)
+            digest.replaceSubrange(28..<32, with: odd)
+            entries.append((FrameTag.chunk, digest, off, frameLen))
+        }
+
+        // End-of-frames sentinel + entryCount + sorted index + 28-byte trailer.
+        raw.append(contentsOf: u32be(0))
+        let entryCount = UInt64(entries.count)
+        raw.append(contentsOf: u64be(entryCount))
+        let indexOffset = UInt64(raw.count)
+        for entry in entries {
+            raw.append(entry.tag)
+            raw.append(contentsOf: entry.digest)
+            raw.append(contentsOf: u64be(entry.offset))
+            raw.append(contentsOf: u32be(entry.frameLen))
+        }
+        raw.append(HashAlg.sha256.code)
+        raw.append(contentsOf: [0, 0, 0])
+        raw.append(contentsOf: u64be(entryCount))
+        raw.append(contentsOf: u64be(indexOffset))
+        raw.append(contentsOf: Scionic.bundleIndexMagic)
+
+        let bs = try BundleStore(bytes: raw)
+        defer { bs.close() }
+        XCTAssertEqual(try bs.get(.record, root.hash), recBytes)
+        for (i, entry) in entries.dropFirst().enumerated() {
+            let h = try Hash(.sha256, bytes: entry.digest)
+            let got = try XCTUnwrap(bs.get(.chunk, h))
+            XCTAssertEqual(got, u32be(UInt32(i)))
+
+            // Adjacent absent key (even number immediately before each odd key).
+            var absent = entry.digest
+            let v = (UInt32(i) * 2 + 1) - 1
+            absent.replaceSubrange(28..<32, with: u32be(v))
+            let hAbsent = try Hash(.sha256, bytes: absent)
+            XCTAssertNil(try bs.get(.chunk, hAbsent))
+        }
+        // Key greater than all entries and key smaller than all entries.
+        let hiMissing = try Hash(.sha256, bytes: [UInt8](repeating: 0xff, count: 32))
+        XCTAssertNil(try bs.get(.chunk, hiMissing))
+        XCTAssertNil(try bs.get(.record, hiMissing))
+        let loMissing = try Hash(.sha256, bytes: [UInt8](repeating: 0x00, count: 32))
+        XCTAssertNil(try bs.get(.chunk, loMissing))
+    }
 }

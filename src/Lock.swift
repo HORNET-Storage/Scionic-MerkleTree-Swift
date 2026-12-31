@@ -50,6 +50,57 @@ final class Lock: @unchecked Sendable {
     }
 }
 
+/// A reader-writer lock for state that several threads share.
+///
+/// Many readers may hold the lock at once, while a writer holds it alone.
+final class RWLock: @unchecked Sendable {
+    #if os(Windows)
+    private let lock = UnsafeMutablePointer<SRWLOCK>.allocate(capacity: 1)
+    #else
+    private let lock = UnsafeMutablePointer<pthread_rwlock_t>.allocate(capacity: 1)
+    #endif
+
+    init() {
+        #if os(Windows)
+        InitializeSRWLock(lock)
+        #else
+        let status = pthread_rwlock_init(lock, nil)
+        precondition(status == 0, "pthread_rwlock_init gave \(status)")
+        #endif
+    }
+
+    deinit {
+        #if !os(Windows)
+        _ = pthread_rwlock_destroy(lock)
+        #endif
+        lock.deallocate()
+    }
+
+    func withReadLock<T>(_ body: () throws -> T) rethrows -> T {
+        #if os(Windows)
+        AcquireSRWLockShared(lock)
+        defer { ReleaseSRWLockShared(lock) }
+        #else
+        let status = pthread_rwlock_rdlock(lock)
+        precondition(status == 0, "pthread_rwlock_rdlock gave \(status)")
+        defer { _ = pthread_rwlock_unlock(lock) }
+        #endif
+        return try body()
+    }
+
+    func withWriteLock<T>(_ body: () throws -> T) rethrows -> T {
+        #if os(Windows)
+        AcquireSRWLockExclusive(lock)
+        defer { ReleaseSRWLockExclusive(lock) }
+        #else
+        let status = pthread_rwlock_wrlock(lock)
+        precondition(status == 0, "pthread_rwlock_wrlock gave \(status)")
+        defer { _ = pthread_rwlock_unlock(lock) }
+        #endif
+        return try body()
+    }
+}
+
 /// State that several threads share, behind a lock.
 final class Shared<State>: @unchecked Sendable {
     private let lock = Lock()
