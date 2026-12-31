@@ -45,7 +45,7 @@ final class LetGoTests: XCTestCase {
         }
         XCTAssertNoThrow(try readFile(store, model, to: BrokenSink(left: 1_000)))
         // The same for one who reads from a peer and keeps nothing.
-        let remote = try Remote(peer: TestPeer(store), root: root)
+        let remote = try openRemoteFixed(peer: TestPeer(store), root: root)
         toldAsBroken(assertFails(try remote.read(model, offset: 0, length: 1_000, to: BrokenSink(left: 500)), "stream"), "from a peer")
         // And a bundle that cannot be written.
         toldAsBroken(assertFails(try exportBundle(store, root, to: BrokenSink(left: 100)), "stream"), "a bundle")

@@ -42,13 +42,30 @@ private let askChunks: UInt8 = 0x37
 private let askChunk: UInt8 = 0x38
 private let askHave: UInt8 = 0x39
 
+/// Whether `tag` is a known request kind in 3.0.
+func isKnownRequestTag(_ tag: UInt8) -> Bool {
+    (askRecord...askHave).contains(tag)
+}
+
 extension Scionic {
-    /// What starts a bundle: a tree written out as one stream of frames.
+    /// What starts a bundle: a tree written out as one stream of frames followed
+    /// by a sorted fixed-width lookup index and trailer.
     public static let bundleMagic: [UInt8] = Array("SCIONIC".utf8) + [0x02]
+    /// What ends a bundle trailer (the last 8 bytes of a valid bundle).
+    public static let bundleIndexMagic: [UInt8] = Array("SCIONIDX".utf8)
+    /// Fixed size of the bundle footer trailer in bytes:
+    /// `alg (1) + reserved (3) + entry_count (8) + index_offset (8) + magic (8)`.
+    public static let bundleTrailerBytes = 28
     /// The most bytes a request may take. The longest one asks for a name in a
     /// folder: its first byte, the hash algorithm byte, the longest hash (64
     /// bytes), and the longest name with its length.
     public static let maxRequestBytes = 1 + 1 + maxDigestBytes + 2 + maxNameBytes
+}
+
+/// Fixed byte width of one sorted bundle index entry for `alg`:
+/// `kind (1) + digest (L) + frame_offset (8) + frame_len (4)`.
+func bundleEntryBytes(_ alg: HashAlg) -> Int {
+    1 + alg.digestLen + 8 + 4
 }
 
 /// The most bytes that are set aside for a frame before they have come. A
@@ -57,6 +74,9 @@ extension Scionic {
 private let readStepBytes = 1 << 20
 
 /// What a receiver asks a peer for.
+#if hasAttribute(nonexhaustive)
+@nonexhaustive
+#endif
 public enum Request: Hashable, Sendable {
     /// The record of a root.
     case record(Root)
@@ -180,11 +200,16 @@ public enum Request: Hashable, Sendable {
 }
 
 /// Why a peer does not answer.
+#if hasAttribute(nonexhaustive)
+@nonexhaustive
+#endif
 public enum Refusal: UInt8, Hashable, Sendable {
     /// It does not hold what was asked for.
     case notHeld = 1
     /// What was asked for lies outside the list or the file.
     case outOfRange = 2
+    /// It does not support the kind of request that was sent.
+    case notSupported = 3
 }
 
 /// Which chunks of a file a peer holds: one bit a chunk, in the file's order. A
@@ -199,8 +224,12 @@ public struct HaveMap: Hashable, Sendable {
         guard count <= Scionic.maxListItems else {
             throw invalid("a map for more chunks than a file can have")
         }
+        let byteCount = (count + 7) / 8
+        guard let length = Int(exactly: byteCount) else {
+            throw ScionicError.allocationFailed(resource: "a map of held chunks", requested: byteCount)
+        }
         self.count = count
-        self.bits = [UInt8](repeating: 0, count: Int((count + 7) / 8))
+        self.bits = [UInt8](repeating: 0, count: length)
     }
 
     /// Whether chunk `index` is held. A chunk beyond the count is not.
@@ -248,6 +277,9 @@ public struct HaveMap: Hashable, Sendable {
 }
 
 /// A frame, read.
+#if hasAttribute(nonexhaustive)
+@nonexhaustive
+#endif
 public enum Frame: Hashable, Sendable {
     /// A record: the whole frame.
     case record(ArraySlice<UInt8>)
@@ -406,11 +438,11 @@ public func writeFrame(_ sink: any ByteSink, _ frame: [UInt8]) throws {
 /// Writes one frame, which is lent for the call only, to a stream: its length
 /// as four bytes, then the frame.
 public func writeFrame(_ sink: any ByteSink, _ frame: UnsafeRawBufferPointer) throws {
-    guard frame.count <= Int(UInt32.max) else {
+    guard let length = UInt32(exactly: frame.count) else {
         throw ScionicError.limitExceeded(what: "a frame", limit: UInt64(UInt32.max), requested: UInt64(frame.count))
     }
     var header: [UInt8] = []
-    header.appendU32(UInt32(frame.count))
+    header.appendU32(length)
     do {
         try sink.write(header)
         try sink.write(frame)
@@ -427,11 +459,12 @@ func writeFrame(_ sink: any ByteSink, tag: UInt8, body: [UInt8]) throws {
 
 /// Writes the frame that `tag` and `body` make, without making it.
 func writeFrame(_ sink: any ByteSink, tag: UInt8, body: UnsafeRawBufferPointer) throws {
-    guard body.count < Int(UInt32.max) else {
-        throw ScionicError.limitExceeded(what: "a frame", limit: UInt64(UInt32.max), requested: UInt64(body.count) + 1)
+    let (total, overflow) = UInt64(body.count).addingReportingOverflow(1)
+    guard !overflow, let length = UInt32(exactly: total) else {
+        throw ScionicError.limitExceeded(what: "a frame", limit: UInt64(UInt32.max), requested: overflow ? .max : total)
     }
     var header: [UInt8] = []
-    header.appendU32(UInt32(body.count + 1))
+    header.appendU32(length)
     header.append(tag)
     do {
         try sink.write(header)
@@ -506,12 +539,12 @@ private func readNextFrom(_ source: any ByteSource, limit: Int, onto frames: ino
     if ended {
         return .closed
     }
-    let length = Int(UInt32(header.0) << 24 | UInt32(header.1) << 16 | UInt32(header.2) << 8 | UInt32(header.3))
-    if length == 0 {
+    let rawLength = UInt32(header.0) << 24 | UInt32(header.1) << 16 | UInt32(header.2) << 8 | UInt32(header.3)
+    if rawLength == 0 {
         return .end
     }
-    guard length <= limit else {
-        throw ScionicError.limitExceeded(what: "a frame", limit: UInt64(limit), requested: UInt64(length))
+    guard UInt64(rawLength) <= UInt64(max(limit, 0)), let length = Int(exactly: rawLength) else {
+        throw ScionicError.limitExceeded(what: "a frame", limit: UInt64(max(limit, 0)), requested: UInt64(rawLength))
     }
     let (end, past) = frames.count.addingReportingOverflow(length)
     guard !past else {

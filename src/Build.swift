@@ -70,6 +70,11 @@ final class Unchecked<Value>: @unchecked Sendable {
 final class Helpers: @unchecked Sendable {
     private let lock = Lock()
     private var free: Int
+    /// Dedicated serial queues for helper closures, reused across windows so
+    /// helpers never serialize on one shared queue or starve on the global
+    /// concurrent pool.
+    private var idleQueues: [DispatchQueue] = []
+    private var nextQueueID = 0
 
     init(free: Int) {
         self.free = max(free, 0)
@@ -101,6 +106,34 @@ final class Helpers: @unchecked Sendable {
 
     func give(_ count: Int) {
         lock.withLock { free += count }
+    }
+
+    /// Takes up to `most` helpers, each with its own dedicated serial queue.
+    func takeQueues(_ most: Int) -> [DispatchQueue] {
+        lock.withLock {
+            let taken = max(0, min(free, most))
+            free -= taken
+            var queues: [DispatchQueue] = []
+            queues.reserveCapacity(taken)
+            for _ in 0..<taken {
+                if let queue = idleQueues.popLast() {
+                    queues.append(queue)
+                } else {
+                    let id = nextQueueID
+                    nextQueueID += 1
+                    queues.append(DispatchQueue(label: "scionic.helper.\(id)"))
+                }
+            }
+            return queues
+        }
+    }
+
+    /// Returns helper queues after all work submitted to them has finished.
+    func giveQueues(_ queues: [DispatchQueue]) {
+        lock.withLock {
+            idleQueues.append(contentsOf: queues)
+            free += queues.count
+        }
     }
 }
 
@@ -326,8 +359,8 @@ private func keepChunksWhile<T>(
     _ items: inout [ChunkRef],
     meanwhile: (_ behind: () -> Bool) -> T
 ) throws -> T {
-    let helping = helpers.take(most)
-    if helping == 0 {
+    let queues = helpers.takeQueues(most)
+    if queues.isEmpty {
         // With no helper, nothing is kept before `meanwhile` is done, and that
         // says nothing of how fast the store keeps.
         let done = meanwhile { false }
@@ -336,7 +369,7 @@ private func keepChunksWhile<T>(
         }
         return done
     }
-    defer { helpers.give(helping) }
+    defer { helpers.giveQueues(queues) }
     let lent = Unchecked(chunks)
     let dealer = Dealer(count: chunks.count)
     let kept = Shared([ChunkRef?](repeating: nil, count: chunks.count))
@@ -353,8 +386,8 @@ private func keepChunksWhile<T>(
         }
     }
     let group = DispatchGroup()
-    for _ in 0..<helping {
-        DispatchQueue.global().async(group: group, execute: work)
+    for queue in queues {
+        queue.async(group: group, execute: work)
     }
     let done = meanwhile { finished.with { $0 } < chunks.count }
     work()
@@ -379,17 +412,23 @@ private func settled(
     ended: Bool
 ) -> [UnsafeRawBufferPointer] {
     var lengths: [Int] = []
-    if let size = chunking.fixedSize.map(Int.init) {
+    switch chunking.mode {
+    case .fastCDCv1:
+        let helping = helpers.take(data.count / lookedThroughByEach - 1)
+        lengths = fastCDCLengths(data, ended: ended, threads: helping + 1, profile: .v1)
+        helpers.give(helping)
+    case .fastCDC256kV1:
+        let helping = helpers.take(data.count / lookedThroughByEach - 1)
+        lengths = fastCDCLengths(data, ended: ended, threads: helping + 1, profile: .v256k)
+        helpers.give(helping)
+    case let .fixed(rawSize):
+        let size = Int(rawSize)
         var left = data.count
         while left > 0 && (ended || left >= size) {
             let length = min(size, left)
             lengths.append(length)
             left -= length
         }
-    } else {
-        let helping = helpers.take(data.count / lookedThroughByEach - 1)
-        lengths = fastCDCLengths(data, ended: ended, threads: helping + 1)
-        helpers.give(helping)
     }
     var chunks: [UnsafeRawBufferPointer] = []
     chunks.reserveCapacity(lengths.count)
@@ -405,11 +444,17 @@ private func settled(
 /// builder may hold, and never less than one chunk of the longest kind.
 private func windowRoom(_ chunking: Chunking, help: Bool) -> Int {
     let room = help ? roomWithHelp : roomAlone
-    guard let size = chunking.fixedSize.map(Int.init) else {
+    switch chunking.mode {
+    case .fastCDCv1:
         return max(room / 2, FastCDC.maxSize)
+    case .fastCDC256kV1:
+        let scale = help ? 4 * FastCDC.maxSize256k : FastCDC.maxSize256k
+        return max(scale, FastCDC.maxSize256k)
+    case let .fixed(rawSize):
+        let size = Int(rawSize)
+        let (most, overflow) = size.multipliedReportingOverflow(by: fixedChunksInAWindow)
+        return max(min(room / 2, overflow ? Int.max : most), size)
     }
-    let (most, overflow) = size.multipliedReportingOverflow(by: fixedChunksInAWindow)
-    return max(min(room / 2, overflow ? Int.max : most), size)
 }
 
 /// One of the two windows a builder holds a file that it reads in.

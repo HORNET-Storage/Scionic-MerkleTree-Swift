@@ -89,6 +89,18 @@ public func readFile(_ store: any Store, _ file: Target, to sink: any ByteSink) 
 
 /// A file's bytes, in memory.
 public func readFile(_ store: any Store, _ file: Target) throws -> [UInt8] {
+    try readFile(store, file, maxBytes: .max)
+}
+
+/// A file's bytes in memory, refusing any file larger than `maxBytes`.
+public func readFile(_ store: any Store, _ file: Target, maxBytes: UInt64) throws -> [UInt8] {
+    if file.size > maxBytes {
+        throw ScionicError.limitExceeded(
+            what: "a file read into memory",
+            limit: maxBytes,
+            requested: file.size
+        )
+    }
     guard file.size <= UInt64(Int.max) else {
         throw ScionicError.sizeOverflow(field: "a file read into memory")
     }

@@ -13,7 +13,7 @@ final class DamageTests: XCTestCase {
         let rot = corpusBytes("rot", Int(chunk.length))
         try swapIn(store, .chunk, chunk.hash, rot)
         for workers in [0, 1, 4] {
-            let error = assertFails(try verify(store, root, options: VerifyOptions(workers: workers)), "corrupt", "\(workers) workers")
+            let error = assertFails(try verifyFixed(store, root, workers: workers), "corrupt", "\(workers) workers")
             if case let .corrupt(what, hash)? = error {
                 XCTAssertEqual(what, "a stored chunk")
                 XCTAssertEqual(hash, chunk.hash)
@@ -26,8 +26,8 @@ final class DamageTests: XCTestCase {
     func testDamageIsRemovedWhenAskedAndAFetchMakesTheTreeWhole() throws {
         let (_, source, root) = try sampleTree("damage-mended")
         let dest = MemoryStore()
-        try fetch(dest, root, from: TestPeer(source))
-        _ = try verify(dest, root)
+        try fetchFixed(dest, root, from: TestPeer(source))
+        _ = try verifyFixed(dest, root)
         let model = try targetAt(dest, root, "weights/model.bin")
         let weights = try targetAt(dest, root, "weights")
         let list = try fileOf(dest, model)
@@ -36,14 +36,14 @@ final class DamageTests: XCTestCase {
         let (same, other) = (list.items[1], list.items[4])
         try swapIn(dest, .chunk, same.hash, corpusBytes("rot-1", Int(same.length)))
         try swapIn(dest, .chunk, other.hash, corpusBytes("rot-2", 7))
-        let error = assertFails(try verify(dest, root, options: VerifyOptions(discardDamaged: true)), "missing")
+        let error = assertFails(try verifyFixed(dest, root, discardDamaged: true), "missing")
         if case let .missing(what, _)? = error {
             XCTAssertEqual(what, "the chunk")
         }
         XCTAssertFalse(try dest.has(.chunk, same.hash))
         XCTAssertFalse(try dest.has(.chunk, other.hash))
-        try fetch(dest, root, from: TestPeer(source))
-        _ = try verify(dest, root)
+        try fetchFixed(dest, root, from: TestPeer(source))
+        _ = try verifyFixed(dest, root)
 
         // A list and the record: checking names them, and a fetch replaces them
         // without being told to, because it cannot go on with them.
@@ -54,12 +54,12 @@ final class DamageTests: XCTestCase {
         ]
         for (kind, hash, harmed, what) in cases {
             try swapIn(dest, kind, hash, harmed)
-            if case let .corrupt(named, damaged)? = assertFails(try verify(dest, root), "corrupt", what) {
+            if case let .corrupt(named, damaged)? = assertFails(try verifyFixed(dest, root), "corrupt", what) {
                 XCTAssertEqual(named, what)
                 XCTAssertEqual(damaged, hash)
             }
-            try fetch(dest, root, from: TestPeer(source))
-            _ = try verify(dest, root)
+            try fetchFixed(dest, root, from: TestPeer(source))
+            _ = try verifyFixed(dest, root)
         }
     }
 
@@ -80,12 +80,12 @@ final class DamageTests: XCTestCase {
         // whatever a list says of them.
         let holder = MemoryStore()
         try holder.put(.chunk, item.hash, whole)
-        assertFails(try fetch(holder, root, from: TestPeer(forger)), "sizeMismatch")
+        assertFails(try fetchFixed(holder, root, from: TestPeer(forger)), "sizeMismatch")
         XCTAssertEqual(try holder.get(.chunk, item.hash), whole)
         // The same when the list is in the store already.
         try forger.put(.chunk, item.hash, whole)
-        assertFails(try Intake(store: forger, root: root), "sizeMismatch")
-        assertFails(try verify(forger, root, options: VerifyOptions(discardDamaged: true)), "sizeMismatch")
+        assertFails(try intakeFixed(store: forger, root: root), "sizeMismatch")
+        assertFails(try verifyFixed(forger, root, discardDamaged: true), "sizeMismatch")
         XCTAssertTrue(try forger.has(.chunk, item.hash))
     }
 }

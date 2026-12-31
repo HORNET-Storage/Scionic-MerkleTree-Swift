@@ -38,7 +38,8 @@ final class BuildTests: XCTestCase {
         // The same folder, named by another path to it.
         let storeC = MemoryStore()
         XCTAssertEqual(try build(storeC, path: first + "/weights/..", options: smallOptions()), rootA)
-        XCTAssertTrue(rootA.text.hasPrefix("bafkrei"))
+        XCTAssertTrue(rootA.text.hasPrefix("nsci1qyf"), rootA.text)
+        XCTAssertEqual(rootA.text.utf8.count, 66)
     }
 
     func testTheRootIsWhatTheFormatSaysItIs() throws {
@@ -93,8 +94,8 @@ final class BuildTests: XCTestCase {
         let store = MemoryStore()
         let root = try build(store, path: top, options: smallOptions(hash: .sha3_512))
         XCTAssertEqual(root.alg, .sha3_512)
-        XCTAssertTrue(root.text.hasPrefix("bafkriq"), root.text)
-        XCTAssertEqual(root.text.utf8.count, 110)
+        XCTAssertTrue(root.text.hasPrefix("nsci1qy2"), root.text)
+        XCTAssertEqual(root.text.utf8.count, 117)
 
         let aItems = [Oracle.Item.of(.sha3_512, a)]
         let bItems = stride(from: 0, to: b.count, by: 16).map { Oracle.Item.of(.sha3_512, Array(b[$0..<min($0 + 16, b.count)])) }
@@ -114,7 +115,7 @@ final class BuildTests: XCTestCase {
         XCTAssertEqual(try store.get(.folderList, Hash(.sha3_512, bytes: topHash)), Oracle.folderListBytes(tree))
         XCTAssertEqual(try store.get(.fileList, Hash(.sha3_512, bytes: bHash)), Oracle.fileListBytes(bItems))
         XCTAssertEqual(try store.get(.chunk, Hash(.sha3_512, bytes: aItems[0].hash)), a)
-        _ = try verify(store, root, options: VerifyOptions(rechunk: true))
+        _ = try verifyFixed(store, root, rechunk: true)
 
         // Multi-worker determinism for SHA3-512.
         for workers in [1, 4] {
@@ -132,7 +133,7 @@ final class BuildTests: XCTestCase {
         XCTAssertEqual(model.hash, copy.hash)
         XCTAssertEqual(model.target, copy.target)
 
-        let summary = try verify(store, root)
+        let summary = try verifyFixed(store, root)
         let totals = summary.record.totals
         XCTAssertEqual(summary.files, 6)
         XCTAssertEqual(summary.folders, 5)
@@ -170,8 +171,8 @@ final class BuildTests: XCTestCase {
         // the same file. Two new folders: the one that holds the change, and the
         // top, which holds both.
         XCTAssertEqual(after, [before[0] + 1, before[1] + 1, before[2] + 2])
-        _ = try verify(store, first)
-        _ = try verify(store, second)
+        _ = try verifyFixed(store, first)
+        _ = try verifyFixed(store, second)
         let renamed = try XCTUnwrap(lookup(store, second, path: "notes.txt"))
         let original = try XCTUnwrap(lookup(store, first, path: "readme.txt"))
         XCTAssertEqual(renamed.hash, original.hash)
@@ -201,7 +202,7 @@ final class BuildTests: XCTestCase {
         }
 
         let root = try builder.finish(top: file)
-        let summary = try verify(store, root)
+        let summary = try verifyFixed(store, root)
         let totals = summary.record.totals
         XCTAssertEqual(summary.record.top.size, 48)
         XCTAssertEqual([totals.chunks, totals.chunkBytes, totals.listBytes], [2, 32, 108])
@@ -220,7 +221,7 @@ final class BuildTests: XCTestCase {
             Entry(name: "first", target: first),
         ])
         let root = try builder.finish(top: top)
-        let totals = try verify(store, root).record.totals
+        let totals = try verifyFixed(store, root).record.totals
         XCTAssertEqual([totals.chunks, totals.chunkBytes], [3, 42])
         // The builder sorted the entries by name.
         XCTAssertEqual(try folderOf(store, top).entries.map(\.name), ["first", "second"])
@@ -240,7 +241,7 @@ final class BuildTests: XCTestCase {
         for (store, root) in built {
             XCTAssertEqual(root, built[0].1)
             XCTAssertEqual(try contents(store), try contents(built[0].0))
-            _ = try verify(store, root)
+            _ = try verifyFixed(store, root)
         }
     }
 
@@ -309,7 +310,7 @@ final class BuildTests: XCTestCase {
         XCTAssertEqual(model.extra.text("kind"), "f")
         // Extra data sits beside the name: the file itself is the same file.
         XCTAssertEqual(model.hash, try lookup(plainStore, plain, path: "weights/model.bin")?.hash)
-        _ = try verify(store, root)
+        _ = try verifyFixed(store, root)
     }
 
     func testAFileOnItsOwnIsATree() throws {
@@ -319,7 +320,7 @@ final class BuildTests: XCTestCase {
         try writeFile(path, data)
         let store = MemoryStore()
         let root = try build(store, path: path, options: smallOptions())
-        let summary = try verify(store, root)
+        let summary = try verifyFixed(store, root)
         XCTAssertEqual(summary.record.top.kind, .file)
         XCTAssertEqual(summary.files, 1)
         XCTAssertEqual(summary.folders, 0)
@@ -332,7 +333,7 @@ final class BuildTests: XCTestCase {
         let emptyPath = temp.join("empty")
         try writeFile(emptyPath, [])
         let empty = try build(store, path: emptyPath, options: smallOptions())
-        let totals = try verify(store, empty).record.totals
+        let totals = try verifyFixed(store, empty).record.totals
         XCTAssertEqual([totals.chunks, totals.chunkBytes, totals.listBytes], [0, 0, 0])
     }
 
@@ -419,7 +420,7 @@ final class BuildTests: XCTestCase {
         }
         // 128 folders, one inside the other, is the most there can be.
         let root = try builder.finish(top: inner)
-        XCTAssertEqual(try verify(store, root).folders, 128)
+        XCTAssertEqual(try verifyFixed(store, root).folders, 128)
 
         builder = Builder(store: store, chunking: smallChunks())
         let oneMore = try builder.folder([Entry(name: "d", target: inner)])
@@ -449,7 +450,7 @@ final class BuildTests: XCTestCase {
             return try builder.finish(top: top)
         }
         // The top, 27 folders, and the hundred: 128 on the longest way down.
-        _ = try verify(store, try hundredDeep(27))
+        _ = try verifyFixed(store, try hundredDeep(27))
         // One more on the way, and the hundred sit too deep under `far`, though
         // they are well within the limit under `near`.
         expectError({ _ = try hundredDeep(28) }) { error in

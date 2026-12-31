@@ -359,12 +359,14 @@ final class FormatTests: XCTestCase {
 
     func testAWayOfChunkingHasOneSpellingAndHoldsChunksToItsLengths() throws {
         XCTAssertEqual(Chunking.fastCDCv1.tag, "fastcdc-v1")
+        XCTAssertEqual(Chunking.fastCDC256kV1.tag, "fastcdc-256k-v1")
         XCTAssertEqual(try Chunking.fixed(16).tag, "fixed-16")
-        for chunking in [Chunking.fastCDCv1, try .fixed(1), try .fixed(16), try .fixed(UInt32(Scionic.maxChunkBytes))] {
+        for chunking in [Chunking.fastCDCv1, Chunking.fastCDC256kV1, try .fixed(1), try .fixed(16), try .fixed(UInt32(Scionic.maxChunkBytes))] {
             XCTAssertEqual(try Chunking(tag: bytes(chunking.tag)), chunking)
         }
         for tag in [
-            "", "fastcdc-v2", "FASTCDC-V1", "fastcdc-v1 ", "fixed-", "fixed-0", "fixed-016", "fixed-+16",
+            "", "fastcdc-v2", "FASTCDC-V1", "fastcdc-v1 ", "FASTCDC-256K-V1", "fastcdc-256k-v2",
+            "fixed-", "fixed-0", "fixed-016", "fixed-+16",
             "fixed-16 ", "fixed-2m", "fixed-8388609", "fixed-99999999", "fixed-4294967297",
         ] {
             XCTAssertThrowsError(try Chunking(tag: bytes(tag)), tag)
@@ -381,6 +383,18 @@ final class FormatTests: XCTestCase {
         XCTAssertNoThrow(try content.checkLength(max, isLast: true))
         XCTAssertThrowsError(try content.checkLength(max + 1, isLast: true))
         XCTAssertThrowsError(try content.checkLength(0, isLast: true))
+
+        let backup = Chunking.fastCDC256kV1
+        let min256 = UInt32(FastCDC.minSize256k)
+        let max256 = UInt32(FastCDC.maxSize256k)
+        XCTAssertNoThrow(try backup.checkLength(min256 + 1, isLast: false))
+        XCTAssertNoThrow(try backup.checkLength(max256, isLast: false))
+        XCTAssertThrowsError(try backup.checkLength(min256, isLast: false))
+        XCTAssertThrowsError(try backup.checkLength(max256 + 1, isLast: false))
+        XCTAssertNoThrow(try backup.checkLength(1, isLast: true))
+        XCTAssertNoThrow(try backup.checkLength(max256, isLast: true))
+        XCTAssertThrowsError(try backup.checkLength(max256 + 1, isLast: true))
+        XCTAssertThrowsError(try backup.checkLength(0, isLast: true))
 
         let fixed = try Chunking.fixed(16)
         XCTAssertNoThrow(try fixed.checkLength(16, isLast: false))
@@ -634,5 +648,42 @@ final class FormatTests: XCTestCase {
             carrying += [0, 1, UInt8(ascii: "a")]
             XCTAssertThrowsError(try FolderBranch(decoding: carrying))
         }
+    }
+
+    func testReservedScionicPrefixIsRefusedByBuildersAndAcceptedByReaders() throws {
+        XCTAssertEqual(Scionic.reservedExtraPrefix, "scionic.")
+        var extra = ExtraData()
+        XCTAssertThrowsError(try extra.insert("scionic.future", text: "1"))
+        XCTAssertThrowsError(try extra.insert("scionic.", text: ""))
+        XCTAssertThrowsError(try extra.insert("scionic.\u{0301}", text: "1"))
+        XCTAssertNoThrow(try extra.insert("scionic", text: "ok"))
+
+        // Decoding bytes carrying an unknown `scionic.*` key succeeds.
+        let name = bytes("scionic.future")
+        var raw = u16be(1)
+        raw += u16be(UInt16(name.count))
+        raw += name
+        raw += u16be(1)
+        raw.append(UInt8(ascii: "1"))
+        var reader = ByteReader(raw, what: "extra data")
+        let decoded = try ExtraData.decode(&reader)
+        try reader.finish()
+        XCTAssertEqual(decoded.text("scionic.future"), "1")
+    }
+
+    func testChunkingProfilesAndFixedSizeMatchSpecification() throws {
+        XCTAssertTrue(Chunking.fastCDCv1.isContentDefined)
+        XCTAssertNil(Chunking.fastCDCv1.fixedSize)
+        XCTAssertEqual(Chunking.fastCDCv1.maxChunkBytes, FastCDC.maxSize)
+        XCTAssertTrue(Chunking.fastCDC256kV1.isContentDefined)
+        XCTAssertNil(Chunking.fastCDC256kV1.fixedSize)
+        XCTAssertEqual(Chunking.fastCDC256kV1.maxChunkBytes, FastCDC.maxSize256k)
+        let fixed = try Chunking.fixed(16)
+        XCTAssertFalse(fixed.isContentDefined)
+        XCTAssertEqual(fixed.fixedSize, 16)
+        XCTAssertEqual(fixed.maxChunkBytes, 16)
+        XCTAssertThrowsError(try Chunking.fixed(UInt32.max))
+        XCTAssertThrowsError(try Chunking.fastCDCv1.checkLength(UInt32.max, isLast: true))
+        XCTAssertThrowsError(try Chunking.fastCDC256kV1.checkLength(UInt32.max, isLast: true))
     }
 }

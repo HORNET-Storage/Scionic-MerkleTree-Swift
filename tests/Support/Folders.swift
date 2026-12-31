@@ -55,6 +55,47 @@ func smallOptions(hash: HashAlg = .sha256) -> BuildOptions {
     BuildOptions(chunking: smallChunks(), hash: hash)
 }
 
+let fixedIntake = IntakeOptions(allowFixedChunking: true)
+let fixedVerify = VerifyOptions(allowFixedChunking: true)
+
+@discardableResult
+func verifyFixed(
+    _ store: any Store,
+    _ root: Root,
+    rechunk: Bool = false,
+    discardDamaged: Bool = false,
+    workers: Int = 0
+) throws -> Summary {
+    try verify(
+        store,
+        root,
+        options: VerifyOptions(
+            rechunk: rechunk,
+            discardDamaged: discardDamaged,
+            workers: workers,
+            allowFixedChunking: true
+        )
+    )
+}
+
+@discardableResult
+func fetchFixed(_ store: any Store, _ root: Root, from peer: any Peer) throws -> Summary {
+    try fetch(store, root, from: peer, options: fixedIntake)
+}
+
+@discardableResult
+func importBundleFixed(_ store: any Store, _ root: Root, from source: any ByteSource) throws -> Summary {
+    try importBundle(store, root, from: source, options: fixedIntake)
+}
+
+func openRemoteFixed(peer: any Peer, root: Root) throws -> Remote {
+    try Remote(peer: peer, root: root, options: fixedIntake)
+}
+
+func intakeFixed(store: any Store, root: Root) throws -> Intake {
+    try Intake(store: store, root: root, options: fixedIntake)
+}
+
 /// A folder with files of several sizes, a folder inside a folder, an empty
 /// file and an empty folder. Two of its files have the same bytes.
 func sampleFolder(_ parent: String, _ name: String) throws -> String {

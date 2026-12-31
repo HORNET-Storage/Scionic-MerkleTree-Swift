@@ -32,8 +32,8 @@ func fileByHand(_ store: MemoryStore, _ chunks: [[UInt8]], alg: HashAlg = .sha25
 final class VerifyTests: XCTestCase {
     func testAWholeTreeChecksAndAMissingPartIsNamed() throws {
         let (_, store, root) = try sampleTree("verify-missing")
-        _ = try verify(store, root)
-        _ = try verify(store, root, options: VerifyOptions(rechunk: true))
+        _ = try verifyFixed(store, root)
+        _ = try verifyFixed(store, root, rechunk: true)
 
         let model = try targetAt(store, root, "weights/model.bin")
         let weights = try targetAt(store, root, "weights")
@@ -47,12 +47,12 @@ final class VerifyTests: XCTestCase {
         for (kind, hash, what) in cases {
             let bytes = try kept(store, kind, hash)
             try store.remove(kind, hash)
-            if case let .missing(named, missing)? = assertFails(try verify(store, root), "missing", what) {
+            if case let .missing(named, missing)? = assertFails(try verifyFixed(store, root), "missing", what) {
                 XCTAssertEqual(named, what)
                 XCTAssertEqual(missing, hash)
             }
             try store.put(kind, hash, bytes)
-            _ = try verify(store, root)
+            _ = try verifyFixed(store, root)
         }
     }
 
@@ -77,11 +77,11 @@ final class VerifyTests: XCTestCase {
         for (kind, hash, forged, what) in cases {
             let honest = try kept(store, kind, hash)
             try swapIn(store, kind, hash, forged)
-            if let error = assertFails(try verify(store, root), nil, what) {
+            if let error = assertFails(try verifyFixed(store, root), nil, what) {
                 XCTAssertTrue(["corrupt", "sizeMismatch", "invalidData"].contains(error.caseName), "\(what): \(error)")
             }
             try swapIn(store, kind, hash, honest)
-            _ = try verify(store, root)
+            _ = try verifyFixed(store, root)
         }
     }
 
@@ -107,7 +107,7 @@ final class VerifyTests: XCTestCase {
             let forgedRoot = forged.root
             XCTAssertNotEqual(forgedRoot, root)
             try store.put(.record, forgedRoot.hash, forged.encode())
-            if case let .totalsMismatch(named, _, _)? = assertFails(try verify(store, forgedRoot), "totalsMismatch", "\(totals)") {
+            if case let .totalsMismatch(named, _, _)? = assertFails(try verifyFixed(store, forgedRoot), "totalsMismatch", "\(totals)") {
                 XCTAssertEqual(named, field)
             }
         }
@@ -138,7 +138,7 @@ final class VerifyTests: XCTestCase {
         }
         let top = try builder.folder([Entry(name: "d", target: folder), Entry(name: "f", target: file)])
         let root = try builder.finish(top: top)
-        XCTAssertEqual(try verify(store, root).record.top.size, 140)
+        XCTAssertEqual(try verifyFixed(store, root).record.top.size, 140)
     }
 
     func testEveryFileIsHeldToTheWayItsTreeWasChunked() throws {
@@ -162,9 +162,10 @@ final class VerifyTests: XCTestCase {
         assertFails(try Builder(store: store, chunking: .fastCDCv1).finish(top: even))
         // A file of one small chunk fits either way.
         let single = try fileByHand(store, [short])
-        for chunking in [smallChunks(), Chunking.fastCDCv1] {
+        for chunking in [smallChunks(), Chunking.fastCDCv1, Chunking.fastCDC256kV1] {
             let root = try Builder(store: store, chunking: chunking).finish(top: single)
-            _ = try verify(store, root)
+            let options = VerifyOptions(allowFixedChunking: !chunking.isContentDefined)
+            _ = try verify(store, root, options: options)
         }
     }
 
@@ -186,6 +187,18 @@ final class VerifyTests: XCTestCase {
         let forgedRoot = try Builder(store: store, chunking: .fastCDCv1).finish(top: forged)
         _ = try verify(store, forgedRoot)
         assertFails(try verify(store, forgedRoot, options: rechunk), "invalidData")
+
+        // Same check under backup fastcdc-256k-v1: honest passes rechunk by default,
+        // mischunked fails rechunk.
+        let store256 = MemoryStore()
+        let builder256 = Builder(store: store256, chunking: .fastCDC256kV1)
+        let honest256 = try builder256.file(bytes: data)
+        let root256 = try builder256.finish(top: honest256)
+        _ = try verify(store256, root256, options: rechunk)
+        let forged256 = try fileByHand(store256, [Array(data[..<(3 << 19)]), Array(data[(3 << 19)...])])
+        let forgedRoot256 = try Builder(store: store256, chunking: .fastCDC256kV1).finish(top: forged256)
+        _ = try verify(store256, forgedRoot256)
+        assertFails(try verify(store256, forgedRoot256, options: rechunk), "invalidData")
     }
 
     func testAChunkCannotBeListedWithTwoLengths() throws {
@@ -234,7 +247,7 @@ final class VerifyTests: XCTestCase {
         let builder = Builder(store: store, chunking: smallChunks())
         let top = try builder.folder([Entry(name: "one", target: weights), Entry(name: "two", target: weights)])
         let twice = try builder.finish(top: top)
-        let summary = try verify(store, twice)
+        let summary = try verifyFixed(store, twice)
         XCTAssertEqual(summary.folders, 3, "the top, `weights` and `shards`")
         XCTAssertEqual(summary.record.top.size, 2 * weights.size)
         XCTAssertEqual(try folderOf(store, top).count, 2)
@@ -242,19 +255,50 @@ final class VerifyTests: XCTestCase {
 
     func testSHA3_512TreeVerifiesAndFindsCorruptionAndMissingParts() throws {
         let (_, store, root) = try sampleTree("verify-sha3", hash: .sha3_512)
-        _ = try verify(store, root, options: VerifyOptions(rechunk: true))
+        _ = try verifyFixed(store, root, rechunk: true)
         let model = try targetAt(store, root, "weights/model.bin")
         let chunk = try fileOf(store, model).items[5]
         let honest = try kept(store, .chunk, chunk.hash)
         try swapIn(store, .chunk, chunk.hash, corpusBytes("other", 16))
-        if case let .corrupt(_, hash)? = assertFails(try verify(store, root), "corrupt") {
+        if case let .corrupt(_, hash)? = assertFails(try verifyFixed(store, root), "corrupt") {
             XCTAssertEqual(hash, chunk.hash)
         }
         try store.remove(.chunk, chunk.hash)
-        if case let .missing(_, hash)? = assertFails(try verify(store, root), "missing") {
+        if case let .missing(_, hash)? = assertFails(try verifyFixed(store, root), "missing") {
             XCTAssertEqual(hash, chunk.hash)
         }
         try store.put(.chunk, chunk.hash, honest)
-        _ = try verify(store, root)
+        _ = try verifyFixed(store, root)
+    }
+
+    func testFixedChunkingIsRefusedByDefaultAndAcceptedWhenEnabled() throws {
+        let (_, source, root) = try sampleTree("verify-fixed-default")
+        let recordBytes = try kept(source, .record, root.hash)
+        let bundle = BytesSink()
+        try exportBundle(source, root, to: bundle)
+
+        // Default verify, Intake, fetch, importBundle, and Remote refuse
+        // fixed-<n>, and never store the refused record.
+        assertFails(try verify(source, root), "invalidData")
+        assertFails(try Intake(store: source, root: root), "invalidData")
+        let dest = MemoryStore()
+        let intake = try Intake(store: dest, root: root)
+        assertFails(try intake.accept(recordBytes), "invalidData")
+        XCTAssertEqual(try contents(dest), [], "refused record must not be kept")
+        assertFails(try fetch(dest, root, from: TestPeer(source)), "invalidData")
+        XCTAssertEqual(try contents(dest), [])
+        assertFails(try importBundle(dest, root, from: BytesSource(bundle.bytes)), "invalidData")
+        XCTAssertEqual(try contents(dest), [])
+        assertFails(try Remote(peer: TestPeer(source), root: root), "invalidData")
+
+        // Opting in accepts the tree across every entry point.
+        let allow = IntakeOptions(allowFixedChunking: true)
+        let remote = try Remote(peer: TestPeer(source), root: root, options: allow)
+        XCTAssertEqual(remote.record.chunking, smallChunks())
+        _ = try fetch(dest, root, from: TestPeer(source), options: allow)
+        _ = try verify(dest, root, options: VerifyOptions(allowFixedChunking: true))
+        let imported = MemoryStore()
+        _ = try importBundle(imported, root, from: BytesSource(bundle.bytes), options: allow)
+        XCTAssertEqual(try contents(imported), try contents(source))
     }
 }

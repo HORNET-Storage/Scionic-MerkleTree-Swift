@@ -23,7 +23,7 @@ import Android
 
 /// The kinds of thing a store keeps.
 public enum Stored: UInt8, Hashable, Sendable, Comparable, CaseIterable {
-    /// A chunk's bytes, under the SHA-256 of them.
+    /// A chunk's bytes, under its hash.
     case chunk
     /// A file's whole list, under the file's hash.
     case fileList
@@ -203,7 +203,7 @@ func loadRecord(_ store: any Store, _ root: Root) throws -> Record? {
     }
     let record = try Record(decoding: bytes)
     guard record.alg == root.alg else {
-        throw damaged("a stored record", root.hash)
+        throw invalid("a record uses another hash algorithm than its root")
     }
     return record
 }
@@ -247,7 +247,7 @@ func loadFile(_ store: any Store, _ file: Target) throws -> FileList? {
 
 /// Whether `bytes` are the chunk that `item` names.
 func checkChunk(_ item: ChunkRef, _ bytes: ArraySlice<UInt8>, _ what: String) throws {
-    guard bytes.count == Int(item.length) else {
+    guard UInt64(bytes.count) == UInt64(item.length) else {
         throw ScionicError.sizeMismatch(what: what, expected: UInt64(item.length), actual: UInt64(bytes.count))
     }
     guard Hash.of(item.alg, bytes) == item.hash else {
@@ -257,7 +257,7 @@ func checkChunk(_ item: ChunkRef, _ bytes: ArraySlice<UInt8>, _ what: String) th
 
 /// Whether `bytes`, which are lent, are the chunk that `item` names.
 func checkChunk(_ item: ChunkRef, _ bytes: UnsafeRawBufferPointer, _ what: String) throws {
-    guard bytes.count == Int(item.length) else {
+    guard UInt64(bytes.count) == UInt64(item.length) else {
         throw ScionicError.sizeMismatch(what: what, expected: UInt64(item.length), actual: UInt64(bytes.count))
     }
     guard Hash.of(item.alg, bytes) == item.hash else {
@@ -325,7 +325,7 @@ private func checkStoredChunk(_ item: ChunkRef, _ bytes: UnsafeRawBufferPointer)
     guard Hash.of(item.alg, bytes) == item.hash else {
         throw damaged("a stored chunk", item.hash)
     }
-    guard bytes.count == Int(item.length) else {
+    guard UInt64(bytes.count) == UInt64(item.length) else {
         throw ScionicError.sizeMismatch(what: "a stored chunk", expected: UInt64(item.length), actual: UInt64(bytes.count))
     }
 }

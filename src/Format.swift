@@ -1,7 +1,7 @@
 // The things a tree is made of, and their exact bytes.
 //
-// * A chunk is a range of a file's bytes. Its hash is the SHA-256 of those
-//   bytes, and nothing else.
+// * A chunk is a range of a file's bytes. Its hash is the tree's hash
+//   algorithm applied to those bytes, and nothing else.
 // * A file is the list of its chunks, in the file's order.
 // * A folder is the list of its entries, sorted by name. An entry holds a
 //   name, and the file or folder under it.
@@ -51,14 +51,14 @@ public enum Kind: UInt8, Hashable, Sendable, Comparable, CustomStringConvertible
 /// A file or a folder as the thing above it names it: its kind, its hash, and
 /// how many bytes of file content it holds.
 public struct Target: Hashable, Sendable {
-    public var kind: Kind
-    public var hash: Hash
     public var size: UInt64
+    public var hash: Hash
+    public var kind: Kind
 
     public init(kind: Kind, hash: Hash, size: UInt64) {
-        self.kind = kind
-        self.hash = hash
         self.size = size
+        self.hash = hash
+        self.kind = kind
     }
 
     /// The hash algorithm used by this target.
@@ -147,6 +147,9 @@ public struct ExtraData: Hashable, Sendable {
         guard !name.isEmpty, name.count <= Scionic.maxExtraNameBytes else {
             throw invalid("the name of an extra value is not 1 to 64 bytes")
         }
+        if name.starts(with: Scionic.reservedExtraPrefix.utf8) {
+            throw invalid("extra data names starting with \"scionic.\" are reserved")
+        }
         guard value.count <= Scionic.maxExtraValueBytes else {
             throw invalid("an extra value is longer than 1,024 bytes")
         }
@@ -213,6 +216,14 @@ public struct ExtraData: Hashable, Sendable {
 
     var encodedCount: Int {
         values.reduce(2) { $0 + 4 + $1.name.count + $1.value.count }
+    }
+
+    /// Approximate in-memory footprint including map and buffer overhead.
+    var estimatedBytes: UInt64 {
+        saturatingAddU64(
+            saturatingMultiplyU64(UInt64(values.count), 128),
+            UInt64(encodedCount)
+        )
     }
 
     func encode(into out: inout [UInt8]) {
@@ -284,7 +295,7 @@ public struct ChunkRef: Hashable, Sendable {
     public var alg: HashAlg { hash.alg }
 
     func check() throws {
-        guard length >= 1, Int(length) <= Scionic.maxChunkBytes else {
+        guard length >= 1, length <= UInt32(Scionic.maxChunkBytes) else {
             throw invalid("a chunk does not hold 1 byte to 8 MiB")
         }
     }
@@ -297,7 +308,7 @@ public struct ChunkRef: Hashable, Sendable {
 
     /// Whether `bytes` are the chunk this item names.
     public func matches(_ bytes: UnsafeRawBufferPointer) -> Bool {
-        bytes.count == Int(length) && hashBytes(hash.alg, bytes) == hash
+        UInt64(bytes.count) == UInt64(length) && hashBytes(hash.alg, bytes) == hash
     }
 
     func encode(into out: inout [UInt8]) {
@@ -552,6 +563,10 @@ public struct FileList: Hashable, Sendable {
         UInt64(items.count) * UInt64(alg.listItemBytes)
     }
 
+    var estimatedBytes: UInt64 {
+        saturatingMultiplyU64(UInt64(items.count), UInt64(MemoryLayout<ChunkRef>.stride))
+    }
+
     /// Whether every chunk has a length that `chunking` gives.
     public func checkChunking(_ chunking: Chunking) throws {
         try chunking.checkCount(size: size, count: count)
@@ -593,6 +608,13 @@ public struct OpenFile: Sendable {
 
     /// The hash algorithm used by this file.
     public var alg: HashAlg { list.alg }
+
+    var estimatedBytes: UInt64 {
+        saturatingAddU64(
+            saturatingAddU64(list.estimatedBytes, tree.estimatedBytes),
+            saturatingMultiplyU64(UInt64(starts.count), 8)
+        )
+    }
 
     public init(_ list: FileList) throws {
         self.init(list: list, tree: try ListTree(alg: list.alg, kind: .file, leaves: list.leaves))
@@ -744,7 +766,10 @@ private func branchHeader(_ reader: inout ByteReader) throws -> (count: UInt64, 
     guard count <= Scionic.maxListItems, !overflow, end <= count else {
         throw invalid("a branch lies outside its list")
     }
-    return (count, start, Int(shown))
+    guard let shownCount = Int(exactly: shown) else {
+        throw invalid("a branch lies outside its list")
+    }
+    return (count, start, shownCount)
 }
 
 private func carriedCount(_ reader: inout ByteReader) throws -> Int {
@@ -808,11 +833,23 @@ public struct FolderList: Hashable, Sendable {
 
     public func encode() -> [UInt8] {
         var out: [UInt8] = []
-        out.reserveCapacity(Int(encodedCount))
+        if let capacity = Int(exactly: encodedCount) {
+            out.reserveCapacity(capacity)
+        }
         for entry in entries {
             entry.encode(into: &out)
         }
         return out
+    }
+
+    var estimatedBytes: UInt64 {
+        entries.reduce(UInt64(0)) { sum, entry in
+            let entryBytes = saturatingAddU64(
+                saturatingAddU64(UInt64(MemoryLayout<Entry>.stride), UInt64(entry.nameBytes.count)),
+                entry.extra.estimatedBytes
+            )
+            return saturatingAddU64(sum, entryBytes)
+        }
     }
 
     /// How many entries the folder has.
@@ -892,6 +929,10 @@ public struct OpenFolder: Sendable {
 
     /// The hash algorithm used by this folder.
     public var alg: HashAlg { list.alg }
+
+    var estimatedBytes: UInt64 {
+        saturatingAddU64(list.estimatedBytes, tree.estimatedBytes)
+    }
 
     public init(_ list: FolderList) throws {
         self.list = list

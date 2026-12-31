@@ -84,6 +84,17 @@ public struct Summary: Hashable, Sendable {
     public let files: UInt64
 }
 
+/// Options for taking in or reading a tree from a peer or bundle.
+public struct IntakeOptions: Hashable, Sendable {
+    /// Accepts trees chunked with `fixed-<n>`, which is for tests and refused
+    /// by default.
+    public var allowFixedChunking: Bool
+
+    public init(allowFixedChunking: Bool = false) {
+        self.allowFixedChunking = allowFixedChunking
+    }
+}
+
 /// How a held tree is checked, beyond what is always checked.
 public struct VerifyOptions: Hashable, Sendable {
     /// Also chunks every file's bytes again, and refuses a file whose list is not
@@ -99,11 +110,20 @@ public struct VerifyOptions: Hashable, Sendable {
     /// How many threads check the tree at once: they hash its chunks, and look
     /// in the store for the chunks of a long list. Zero is one for each core.
     public var workers: Int
+    /// Accepts trees chunked with `fixed-<n>`, which is for tests and refused
+    /// by default.
+    public var allowFixedChunking: Bool
 
-    public init(rechunk: Bool = false, discardDamaged: Bool = false, workers: Int = 0) {
+    public init(
+        rechunk: Bool = false,
+        discardDamaged: Bool = false,
+        workers: Int = 0,
+        allowFixedChunking: Bool = false
+    ) {
         self.rechunk = rechunk
         self.discardDamaged = discardDamaged
         self.workers = workers
+        self.allowFixedChunking = allowFixedChunking
     }
 }
 
@@ -115,6 +135,8 @@ struct Mode {
     /// How many threads look in the store at once for the chunks of a list.
     /// Zero is one for each core.
     var threads = 0
+    /// Whether `fixed-<n>` test chunking is accepted.
+    var allowFixed = false
 }
 
 private struct FolderSlot {
@@ -156,6 +178,21 @@ func saturatingAdd(_ a: Int, _ b: Int) -> Int {
 func saturatingMultiply(_ a: Int, _ b: Int) -> Int {
     let (product, overflow) = a.multipliedReportingOverflow(by: b)
     return overflow ? Int.max : product
+}
+
+func saturatingAddU64(_ a: UInt64, _ b: UInt64) -> UInt64 {
+    let (sum, overflow) = a.addingReportingOverflow(b)
+    return overflow ? UInt64.max : sum
+}
+
+func saturatingSubtractU64(_ a: UInt64, _ b: UInt64) -> UInt64 {
+    let (diff, overflow) = a.subtractingReportingOverflow(b)
+    return overflow ? 0 : diff
+}
+
+func saturatingMultiplyU64(_ a: UInt64, _ b: UInt64) -> UInt64 {
+    let (product, overflow) = a.multipliedReportingOverflow(by: b)
+    return overflow ? UInt64.max : product
 }
 
 /// Takes one tree into a store, checking every part as it arrives.
@@ -202,8 +239,8 @@ public final class Intake {
 
     /// Starts taking in the tree with this root. If the store holds the tree's
     /// record, everything else it holds of the tree is found now.
-    public convenience init(store: any Store, root: Root) throws {
-        try self.init(store: store, root: root, mode: Mode(rechunk: false, discard: true))
+    public convenience init(store: any Store, root: Root, options: IntakeOptions = IntakeOptions()) throws {
+        try self.init(store: store, root: root, mode: Mode(rechunk: false, discard: true, allowFixed: options.allowFixedChunking))
     }
 
     private init(bare store: any Store, root: Root, mode: Mode) {
@@ -234,7 +271,7 @@ public final class Intake {
     /// has passed the checks of a tree that is taken in. Up to `threads` threads
     /// look in the store at once.
     static func measure(_ store: any Store, top: Target, chunking: Chunking, threads: Int) throws -> Totals {
-        let intake = Intake(bare: store, root: Root(hash: .zero(top.alg)), mode: Mode(threads: threads))
+        let intake = Intake(bare: store, root: Root(hash: .zero(top.alg)), mode: Mode(threads: threads, allowFixed: true))
         intake.measuring = chunking
         try intake.refer(top)
         try intake.drain()
@@ -260,7 +297,7 @@ public final class Intake {
 
     /// The longest chunk the tree's way of chunking allows.
     private var longestChunk: Int {
-        record?.chunking.fixedSize.map(Int.init) ?? Scionic.maxChunkBytes
+        record?.chunking.maxChunkBytes ?? Scionic.maxChunkBytes
     }
 
     /// The longest frame that a stream of this tree can hold, whatever comes
@@ -270,11 +307,12 @@ public final class Intake {
     /// record gives the tree. What the store holds already may come too, and is
     /// passed over, so this does not shrink as lists come.
     public var frameLimit: Int {
+        let recordMax = root.alg.maxRecordBytes
         guard let record else {
-            return Scionic.maxRecordBytes
+            return recordMax
         }
         let longest = max(Int(clamping: record.totals.listBytes), longestChunk)
-        return max(saturatingAdd(longest, 1), Scionic.maxRecordBytes)
+        return max(saturatingAdd(longest, 1), recordMax)
     }
 
     /// The longest frame that can answer one of this intake's requests. A peer
@@ -286,13 +324,13 @@ public final class Intake {
         let limit: Int
         switch request {
         case .record:
-            limit = Scionic.maxRecordBytes
+            limit = root.alg.maxRecordBytes
         case .folder:
             limit = saturatingAdd(listsLeft, 1)
         case let .file(file):
             var most: UInt64 = 0
             if let record, let slot = files[file] {
-                most = record.chunking.countBounds(size: slot.size).most
+                most = min(record.chunking.countBounds(size: slot.size).most, Scionic.maxListItems)
             }
             limit = saturatingAdd(min(saturatingMultiply(Int(clamping: most), root.alg.listItemBytes), listsLeft), 1)
         case .chunks, .chunk:
@@ -304,7 +342,14 @@ public final class Intake {
         return max(limit, 2)
     }
 
+    private func checkChunkingAllowed(_ chunking: Chunking) throws {
+        if !mode.allowFixed && !chunking.isContentDefined {
+            throw invalid("fixed chunking is for tests and is not enabled")
+        }
+    }
+
     private func begin(_ record: Record) throws {
+        try checkChunkingAllowed(record.chunking)
         self.record = record
         try refer(record.top)
         try drain()
@@ -537,7 +582,7 @@ public final class Intake {
         if let wrong {
             throw wrong
         }
-        if mode.rechunk && chunking == .fastCDCv1 {
+        if mode.rechunk && chunking.isContentDefined {
             toRechunk.append(list.hash)
         }
     }
@@ -599,6 +644,7 @@ public final class Intake {
 
     /// Chunks a file's bytes again, and holds the result against its list.
     private func rechunk(_ list: FileList) throws {
+        let profile = try chunking()
         let chunker = self.chunker ?? StreamChunker()
         self.chunker = chunker
         let store = self.store
@@ -607,7 +653,7 @@ public final class Intake {
         var at = 0
         var unchunked = list.items.makeIterator()
         let mischunked = invalid("the chunks of a file do not end where its bytes say they end")
-        try chunker.cut(.fastCDCv1, room: 2 * Scionic.maxChunkBytes, read: { buffer in
+        try chunker.cut(profile, room: 2 * profile.maxChunkBytes, read: { buffer in
             while true {
                 if at < current.count {
                     let count = min(buffer.count, current.count - at)
@@ -620,7 +666,7 @@ public final class Intake {
                 guard let item = unread.next() else {
                     return 0
                 }
-                guard let bytes = try store.get(.chunk, item.hash), bytes.count == Int(item.length) else {
+                guard let bytes = try store.get(.chunk, item.hash), UInt64(bytes.count) == UInt64(item.length) else {
                     throw missing("the chunk", item.hash)
                 }
                 current = bytes
@@ -628,7 +674,7 @@ public final class Intake {
             }
         }, onChunks: { pieces in
             for chunk in pieces {
-                guard let item = unchunked.next(), Int(item.length) == chunk.count else {
+                guard let item = unchunked.next(), UInt64(item.length) == UInt64(chunk.count) else {
                     throw mischunked
                 }
             }
@@ -680,6 +726,7 @@ public final class Intake {
             guard decoded.alg == alg else {
                 throw invalid("a record uses another hash algorithm than its root")
             }
+            try checkChunkingAllowed(decoded.chunking)
             try store.put(.record, root.hash, frame)
             try taking { try $0.begin(decoded) }
             return Accepted(what: what, kept: true)
@@ -981,7 +1028,7 @@ private func takeChunk(
         guard let at = slot.wantedAt else {
             return nil
         }
-        guard Int(slot.length) == body.count else {
+        guard UInt64(slot.length) == UInt64(body.count) else {
             throw ScionicError.sizeMismatch(what: "a chunk", expected: UInt64(slot.length), actual: UInt64(body.count))
         }
         slot.wantedAt = nil
@@ -1069,6 +1116,11 @@ final class ChunkFrames {
     /// Whether the frame that was read last is a chunk's.
     var nextIsChunk: Bool {
         heldBytes < memory.count && memory[heldBytes] == FrameTag.chunk
+    }
+
+    /// Byte length of the frame that was read last, before it is held or taken.
+    var nextFrameLength: Int {
+        memory.count - heldBytes
     }
 
     /// Moves the frame that was read last into `frame`, which is emptied first.
@@ -1169,6 +1221,11 @@ final class TakingIn {
         held.nextIsChunk
     }
 
+    /// Byte length of the frame that was read last, before it is held or taken.
+    var nextFrameLength: Int {
+        held.nextFrameLength
+    }
+
     /// Holds the frame that was read last, as `ChunkFrames.hold` does.
     func hold(_ expected: Arrived?) throws {
         held.hold(expected)
@@ -1245,7 +1302,12 @@ final class TakingIn {
 /// The lists are checked first. Then every chunk is hashed again, several at
 /// once, and last, when that is asked for, every file is chunked again.
 public func verify(_ store: any Store, _ root: Root, options: VerifyOptions = VerifyOptions()) throws -> Summary {
-    let mode = Mode(rechunk: options.rechunk, discard: options.discardDamaged, threads: options.workers)
+    let mode = Mode(
+        rechunk: options.rechunk,
+        discard: options.discardDamaged,
+        threads: options.workers,
+        allowFixed: options.allowFixedChunking
+    )
     let intake = try Intake(store: store, root: root, mode: mode)
     try intake.rehashHeld(workers: options.workers)
     try intake.rechunkHeld()

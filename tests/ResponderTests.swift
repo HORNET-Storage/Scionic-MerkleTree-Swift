@@ -180,4 +180,49 @@ final class ResponderTests: XCTestCase {
             assertFails(try OpenFolder(decoding: unsorted, alg: alg))
         }
     }
+
+    func testResponderRecentCacheBoundsDecodedBytesWithRichExtraData() throws {
+        // Regression for D8: folder entries carrying 32 ExtraData pairs have
+        // high decoded heap overhead relative to their item count, so
+        // Responder.recent budgets estimated decoded bytes rather than raw
+        // items.
+        let store = Counting()
+        let builder = Builder(store: store, chunking: smallChunks())
+        let file = try builder.file(bytes: bytes("payload"))
+        var rich = ExtraData()
+        for key in 0..<32 {
+            try rich.insert("k\(padded(key, 2))", text: "v")
+        }
+        var folders: [Hash] = []
+        for id in 0..<4 {
+            let entries = try (0..<10).map { n in
+                try Entry(name: "f\(id)-\(padded(n, 2))", target: file, extra: rich)
+            }
+            folders.append(try builder.folder(entries).hash)
+        }
+
+        func ask(_ responder: Responder, _ folder: Hash) throws {
+            try responder.answer(Request.folderName(folder: folder, name: "f0-00").encode()) { _ in }
+        }
+
+        // With a tight byte budget (~40 KiB), caching one rich folder evicts
+        // the previous one so alternating folders reloads rather than growing
+        // unboundedly.
+        let tight = Responder(store, recent: 40 * 1024)
+        var before = store.listsRead
+        try ask(tight, folders[0])
+        try ask(tight, folders[1])
+        try ask(tight, folders[0])
+        XCTAssertEqual(store.listsRead - before, 3, "tight byte budget must evict older rich folder")
+
+        // With the default byte budget (64 MiB), all 4 folders stay cached.
+        let generous = Responder(store)
+        before = store.listsRead
+        for _ in 0..<3 {
+            for folder in folders {
+                try ask(generous, folder)
+            }
+        }
+        XCTAssertEqual(store.listsRead - before, 4)
+    }
 }

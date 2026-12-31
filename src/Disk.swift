@@ -82,22 +82,86 @@ private func oneName(_ name: [UInt8]) throws -> [UInt8] {
 /// A file that is open, to read or to write.
 final class DiskFile: ByteSource, ByteSink {
     #if os(Windows)
-    private let handle: HANDLE
+    private var handle: HANDLE?
     init(handle: HANDLE) {
         self.handle = handle
     }
     #else
-    private let fd: Int32
+    private var fd: Int32
     init(fd: Int32) {
         self.fd = fd
     }
     #endif
 
-    deinit {
+    func close() {
         #if os(Windows)
-        _ = CloseHandle(handle)
+        if let h = handle {
+            _ = CloseHandle(h)
+            handle = nil
+        }
         #else
-        _ = close(fd)
+        if fd >= 0 {
+            _ = Glibc_or_Darwin_close(fd)
+            fd = -1
+        }
+        #endif
+    }
+
+    deinit {
+        close()
+    }
+
+    func fileSize() throws -> UInt64 {
+        #if os(Windows)
+        guard let handle else {
+            throw SystemFailure(kind: .other, code: 0, message: "the file is closed")
+        }
+        var size = LARGE_INTEGER()
+        if !GetFileSizeEx(handle, &size) {
+            throw systemFailure(GetLastError())
+        }
+        guard size.QuadPart >= 0 else {
+            throw SystemFailure(kind: .other, code: 0, message: "negative file size")
+        }
+        return UInt64(size.QuadPart)
+        #else
+        guard fd >= 0 else {
+            throw SystemFailure(kind: .other, code: 0, message: "the file is closed")
+        }
+        var info = stat()
+        if fstat(fd, &info) != 0 {
+            throw systemFailure(errno)
+        }
+        guard info.st_size >= 0 else {
+            throw SystemFailure(kind: .other, code: 0, message: "negative file size")
+        }
+        return UInt64(info.st_size)
+        #endif
+    }
+
+    func seek(to offset: UInt64) throws {
+        #if os(Windows)
+        guard let handle else {
+            throw SystemFailure(kind: .other, code: 0, message: "the file is closed")
+        }
+        guard let pos = Int64(exactly: offset) else {
+            throw SystemFailure(kind: .other, code: 0, message: "seek offset overflows Int64")
+        }
+        var distance = LARGE_INTEGER()
+        distance.QuadPart = pos
+        if !SetFilePointerEx(handle, distance, nil, DWORD(FILE_BEGIN)) {
+            throw systemFailure(GetLastError())
+        }
+        #else
+        guard fd >= 0 else {
+            throw SystemFailure(kind: .other, code: 0, message: "the file is closed")
+        }
+        guard let pos = off_t(exactly: offset) else {
+            throw SystemFailure(kind: .other, code: 0, message: "seek offset overflows off_t")
+        }
+        if lseek(fd, pos, SEEK_SET) < 0 {
+            throw systemFailure(errno)
+        }
         #endif
     }
 
@@ -106,6 +170,9 @@ final class DiskFile: ByteSource, ByteSink {
             return 0
         }
         #if os(Windows)
+        guard let handle else {
+            throw SystemFailure(kind: .other, code: 0, message: "the file is closed")
+        }
         var read: DWORD = 0
         let asked = DWORD(min(buffer.count, 1 << 30))
         if !ReadFile(handle, buffer.baseAddress, asked, &read, nil) {
@@ -118,6 +185,9 @@ final class DiskFile: ByteSource, ByteSink {
         }
         return Int(read)
         #else
+        guard fd >= 0 else {
+            throw SystemFailure(kind: .other, code: 0, message: "the file is closed")
+        }
         while true {
             let count = Glibc_or_Darwin_read(fd, buffer.baseAddress, buffer.count)
             if count >= 0 {
@@ -131,6 +201,15 @@ final class DiskFile: ByteSource, ByteSink {
     }
 
     func write(_ bytes: UnsafeRawBufferPointer) throws {
+        #if os(Windows)
+        guard let handle else {
+            throw SystemFailure(kind: .other, code: 0, message: "the file is closed")
+        }
+        #else
+        guard fd >= 0 else {
+            throw SystemFailure(kind: .other, code: 0, message: "the file is closed")
+        }
+        #endif
         var done = 0
         while done < bytes.count {
             #if os(Windows)
@@ -165,6 +244,9 @@ final class DiskFile: ByteSource, ByteSink {
     /// it. The short form has a 64-bit number, and every volume has it, but ReFS
     /// does not promise that its short number is one file's alone.
     func identity(long: Bool) throws -> FileIdentity {
+        guard let handle else {
+            throw SystemFailure(kind: .other, code: 0, message: "the file is closed")
+        }
         if long {
             var info = FILE_ID_INFO()
             if !GetFileInformationByHandleEx(handle, FileIdInfo, &info, DWORD(MemoryLayout<FILE_ID_INFO>.size)) {
@@ -204,6 +286,11 @@ func sameFile(_ left: DiskFile, _ right: DiskFile) throws -> Bool {
 #endif
 
 #if !os(Windows)
+@inline(__always)
+private func Glibc_or_Darwin_close(_ fd: Int32) -> Int32 {
+    close(fd)
+}
+
 @inline(__always)
 private func Glibc_or_Darwin_read(_ fd: Int32, _ buffer: UnsafeMutableRawPointer?, _ count: Int) -> Int {
     read(fd, buffer, count)

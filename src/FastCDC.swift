@@ -1,31 +1,50 @@
-// fastcdc-v1: chunking a file by its content (FastCDC, Xia et al. 2016). It is
-// the way a tree's files are chunked. This code and the vectors under
-// spec/fastcdc-vectors define its exact bytes, as the Rust library's do.
+// Content-defined chunking (FastCDC, Xia et al. 2016).
+//
+// * `fastcdc-v1` (standard default): 512 KiB min, 2 MiB target, 8 MiB max.
+//   Use this by default so files deduplicate uniformly across the network.
+// * `fastcdc-256k-v1` (backup for poor or constrained connections): 64 KiB
+//   min, 256 KiB target, 2 MiB max. Shares the exact same frozen gear table as
+//   `fastcdc-v1` with sizes and masks scaled down by 8x.
 //
 // Chunking at a fixed size (`Chunking.fixed`) is there for tests. A tree says
-// in its record which of the two it used, and every file in it is held to that
+// in its record which profile it used, and every file in it is held to that
 // when the tree is checked.
 //
-// Every constant in this file is frozen as fastcdc-v1. A change to a size, a
-// mask, a gear entry or the boundary loop would be another way of chunking
-// under another name, never a change to this one: two builders give the same
-// file the same hash only when both cut at the same bytes.
+// Every constant in this file is frozen. A change to a size, a mask, a gear
+// entry or the boundary loop would be another way of chunking under another
+// name, never a change to an existing one: two builders give the same file the
+// same hash only when both cut at the same bytes.
 
-/// The constants of fastcdc-v1.
+/// The frozen constants of `fastcdc-v1` (standard default) and
+/// `fastcdc-256k-v1` (backup for poor or constrained connections).
 public enum FastCDC {
-    /// No chunk ends within its first `minSize` bytes, and those bytes are not
-    /// hashed. Every chunk but a file's last holds more than this.
+    /// No chunk ends within its first `minSize` bytes (512 KiB), and those
+    /// bytes are not hashed. Every chunk but a file's last holds more than this.
     public static let minSize = 512 * 1024
-    /// Where the strict mask gives way to the loose one.
+    /// Where the strict mask gives way to the loose one for `fastcdc-v1` (2 MiB).
     public static let targetSize = 2048 * 1024
-    /// The most bytes a chunk may hold. A chunk that no byte ends is cut here.
+    /// The most bytes a `fastcdc-v1` chunk may hold (8 MiB). A chunk that no
+    /// byte ends is cut here.
     public static let maxSize = 8192 * 1024
     /// The top 23 bits of the rolling hash: judges places before `targetSize`.
     public static let strictMask: UInt64 = 0xFFFF_FE00_0000_0000
     /// The top 19 bits: judges places from `targetSize` on.
     public static let looseMask: UInt64 = 0xFFFF_E000_0000_0000
+
+    /// Cut-point skipping floor for `fastcdc-256k-v1` (backup for poor
+    /// connections): 64 KiB. Interior chunks are at least 65,537 bytes.
+    public static let minSize256k = 64 * 1024
+    /// Normalization switch for `fastcdc-256k-v1`: 256 KiB.
+    public static let targetSize256k = 256 * 1024
+    /// Forced-cut ceiling for `fastcdc-256k-v1`: 2 MiB.
+    public static let maxSize256k = 2048 * 1024
+    /// The top 20 bits of the rolling hash: judges places before `targetSize256k`.
+    public static let strictMask256k: UInt64 = 0xFFFF_F000_0000_0000
+    /// The top 16 bits: judges places from `targetSize256k` on.
+    public static let looseMask256k: UInt64 = 0xFFFF_0000_0000_0000
+
     /// `G[i]` is the first 8 bytes, as a big-endian number, of
-    /// `SHA-256(gearSeedPrefix + byte i)`.
+    /// `SHA-256(gearSeedPrefix + byte i)`. Shared by both FastCDC profiles.
     public static let gearSeedPrefix = "scionic-fastcdc-v1:gear:"
 }
 
@@ -111,10 +130,36 @@ private func roll(_ hash: UInt64, _ byte: UInt8, _ gear: UnsafePointer<UInt64>) 
     (hash &<< 1) &+ gear[Int(byte)]
 }
 
-/// The length of the next chunk cut from `data`. The caller makes sure that
-/// `data` is either at least `FastCDC.maxSize` bytes long or ends where the
-/// input does: then the cut is final, since it never depends on bytes past
-/// the most a chunk may hold.
+struct FastCDCProfile: Sendable {
+    let minSize: Int
+    let targetSize: Int
+    let maxSize: Int
+    let strictMask: UInt64
+    let looseMask: UInt64
+
+    var firstWholeHash: Int { minSize + gearWindow - 1 }
+
+    static let v1 = FastCDCProfile(
+        minSize: FastCDC.minSize,
+        targetSize: FastCDC.targetSize,
+        maxSize: FastCDC.maxSize,
+        strictMask: FastCDC.strictMask,
+        looseMask: FastCDC.looseMask
+    )
+
+    static let v256k = FastCDCProfile(
+        minSize: FastCDC.minSize256k,
+        targetSize: FastCDC.targetSize256k,
+        maxSize: FastCDC.maxSize256k,
+        strictMask: FastCDC.strictMask256k,
+        looseMask: FastCDC.looseMask256k
+    )
+}
+
+/// The length of the next chunk cut from `data` under `profile`. The caller
+/// makes sure that `data` is either at least `profile.maxSize` bytes long or
+/// ends where the input does: then the cut is final, since it never depends on
+/// bytes past the most a chunk may hold.
 ///
 /// The definition is one byte a step: the rolling hash starts at zero for every
 /// chunk, the first `minSize` bytes are skipped without hashing, each later
@@ -123,25 +168,30 @@ private func roll(_ hash: UInt64, _ byte: UInt8, _ gear: UnsafePointer<UInt64>) 
 /// the chunk after it (length `i + 1`). The strict mask judges places below
 /// `targetSize` and the loose mask the ones from it on. This gives exactly that,
 /// with four hashes at work side by side; the tests hold it to the plain loop.
-func fastCDCBoundary(_ data: UnsafeRawBufferPointer) -> Int {
+@inline(__always)
+func fastCDCBoundary(_ data: UnsafeRawBufferPointer, profile: FastCDCProfile = .v1) -> Int {
     let n = data.count
-    if n <= FastCDC.minSize {
+    if n <= profile.minSize {
         return n
     }
-    let limit = min(n, FastCDC.maxSize)
-    let normal = min(FastCDC.targetSize, limit)
+    let limit = min(n, profile.maxSize)
+    let normal = min(profile.targetSize, limit)
     let bytes = data.baseAddress!.assumingMemoryBound(to: UInt8.self)
     return fastCDCGear.withUnsafeBufferPointer { table in
         let gear = table.baseAddress!
         var h: UInt64 = 0
-        if let cut = scan(bytes, gear, from: FastCDC.minSize, to: normal, mask: FastCDC.strictMask, h: &h) {
+        if let cut = scan(bytes, gear, from: profile.minSize, to: normal, mask: profile.strictMask, h: &h) {
             return cut
         }
-        if let cut = scan(bytes, gear, from: normal, to: limit, mask: FastCDC.looseMask, h: &h) {
+        if let cut = scan(bytes, gear, from: normal, to: limit, mask: profile.looseMask, h: &h) {
             return cut
         }
         return limit
     }
+}
+
+func fastCDC256kBoundary(_ data: UnsafeRawBufferPointer) -> Int {
+    fastCDCBoundary(data, profile: .v256k)
 }
 
 /// Rolls the hash `h` over `data[from..<to]`, and gives the length that the
@@ -230,27 +280,31 @@ private func scan(
 }
 
 /// The boundary as it is written down: one byte a step. For the tests.
-func fastCDCBoundaryPlain(_ data: UnsafeRawBufferPointer) -> Int {
+func fastCDCBoundaryPlain(_ data: UnsafeRawBufferPointer, profile: FastCDCProfile = .v1) -> Int {
     let n = data.count
-    if n <= FastCDC.minSize {
+    if n <= profile.minSize {
         return n
     }
-    let limit = min(n, FastCDC.maxSize)
-    let normal = min(FastCDC.targetSize, limit)
+    let limit = min(n, profile.maxSize)
+    let normal = min(profile.targetSize, limit)
     var h: UInt64 = 0
-    for i in FastCDC.minSize..<normal {
+    for i in profile.minSize..<normal {
         h = (h &<< 1) &+ fastCDCGear[Int(data[i])]
-        if h & FastCDC.strictMask == 0 {
+        if h & profile.strictMask == 0 {
             return i + 1
         }
     }
     for i in normal..<max(normal, limit) {
         h = (h &<< 1) &+ fastCDCGear[Int(data[i])]
-        if h & FastCDC.looseMask == 0 {
+        if h & profile.looseMask == 0 {
             return i + 1
         }
     }
     return limit
+}
+
+func fastCDC256kBoundaryPlain(_ data: UnsafeRawBufferPointer) -> Int {
+    fastCDCBoundaryPlain(data, profile: .v256k)
 }
 
 /// A byte that a chunk may end after, wherever the chunk began: the hash of
@@ -262,45 +316,39 @@ struct Match: Equatable {
 }
 
 /// The first byte of a chunk whose hash holds 64 bytes, counted from the
-/// chunk's start. Hashing begins after `FastCDC.minSize` bytes.
+/// chunk's start for `fastcdc-v1`. Hashing begins after `FastCDC.minSize` bytes.
 let firstWholeHash = FastCDC.minSize + gearWindow - 1
 
 /// The lengths of the chunks of `data`, as `Chunking.cutLengths` gives them for
-/// fastcdc-v1, with `threads` threads at work. Unless `ended`, more of the
+/// `profile`, with `threads` threads at work. Unless `ended`, more of the
 /// stream comes after `data`, and only the chunks that are settled are given:
 /// each whose end is found before the end of `data`, or that holds
-/// `FastCDC.maxSize` bytes. What comes after a chunk's end cannot change where
+/// `profile.maxSize` bytes. What comes after a chunk's end cannot change where
 /// the chunk ends.
-///
-/// Where a chunk ends depends on where it began, so a file's chunks follow one
-/// another. But from a chunk's 64th hashed byte on, its hash holds the 64 bytes
-/// that end there and nothing else, so it is the same wherever the chunk began.
-/// So with several threads, each first finds, in a stretch of its own, every
-/// byte where that hash matches the loose mask, and whether it matches the
-/// strict mask too. Matches are few: one in 512 KiB, on average. The chunks are
-/// then settled one after another from the matches, and only the first 63
-/// hashed bytes of each chunk are rolled over here. That gives exactly the
-/// chunks that one hash gives, rolled over a byte at a time.
-func fastCDCLengths(_ data: UnsafeRawBufferPointer, ended: Bool, threads: Int) -> [Int] {
-    let matches = threads > 1 ? matchesOnThreads(data, threads) : []
+func fastCDCLengths(_ data: UnsafeRawBufferPointer, ended: Bool, threads: Int, profile: FastCDCProfile = .v1) -> [Int] {
+    let matches = threads > 1 ? matchesOnThreads(data, threads, profile: profile) : []
     var lengths: [Int] = []
-    lengths.reserveCapacity(data.count / FastCDC.targetSize + 1)
+    lengths.reserveCapacity(data.count / profile.targetSize + 1)
     var start = 0
     var next = 0
     while start < data.count {
         let rest = UnsafeRawBufferPointer(rebasing: data[start...])
         let length = threads > 1
-            ? boundaryFrom(rest, start: start, matches: matches, next: &next)
-            : fastCDCBoundary(rest)
+            ? boundaryFrom(rest, start: start, matches: matches, next: &next, profile: profile)
+            : fastCDCBoundary(rest, profile: profile)
         // A chunk that runs to the end of what is held, and is shorter than the
         // longest, may end further on.
-        if !ended && length == rest.count && length < FastCDC.maxSize {
+        if !ended && length == rest.count && length < profile.maxSize {
             break
         }
         lengths.append(length)
         start += length
     }
     return lengths
+}
+
+func fastCDC256kLengths(_ data: UnsafeRawBufferPointer, ended: Bool, threads: Int) -> [Int] {
+    fastCDCLengths(data, ended: ended, threads: threads, profile: .v256k)
 }
 
 /// How many stretches of a file there are for each thread that looks through it
@@ -310,14 +358,15 @@ func fastCDCLengths(_ data: UnsafeRawBufferPointer, ended: Bool, threads: Int) -
 /// on it.
 private let stretchesForEach = 8
 
-/// Every match in `data` from `firstWholeHash` on, in order, found by
+/// Every match in `data` from `profile.firstWholeHash` on, in order, found by
 /// `threads` threads, which take its stretches one at a time.
-func matchesOnThreads(_ data: UnsafeRawBufferPointer, _ threads: Int) -> [Match] {
+func matchesOnThreads(_ data: UnsafeRawBufferPointer, _ threads: Int, profile: FastCDCProfile = .v1) -> [Match] {
     let count = data.count
-    guard count > firstWholeHash, let base = data.baseAddress else {
+    let firstWhole = profile.firstWholeHash
+    guard count > firstWhole, let base = data.baseAddress else {
         return []
     }
-    let length = count - firstWholeHash
+    let length = count - firstWhole
     let workers = max(threads, 1)
     let parts = workers * stretchesForEach
     let each = max((length + parts - 1) / parts, 1)
@@ -327,8 +376,8 @@ func matchesOnThreads(_ data: UnsafeRawBufferPointer, _ threads: Int) -> [Match]
     let dealer = Dealer(count: stretches)
     onWorkers(min(workers, stretches)) { _ in
         while let stretch = dealer.take() {
-            let from = firstWholeHash + stretch * each
-            let matches = findMatches(bytes.value, from: from, to: min(from + each, count))
+            let from = firstWhole + stretch * each
+            let matches = findMatches(bytes.value, from: from, to: min(from + each, count), profile: profile)
             found.with { $0[stretch] = matches }
         }
     }
@@ -340,11 +389,12 @@ func matchesOnThreads(_ data: UnsafeRawBufferPointer, _ threads: Int) -> [Match]
 ///
 /// It rolls over four stretches side by side, as `scan` does, and notes every
 /// match of the four instead of stopping at the first.
-private func findMatches(_ data: UnsafePointer<UInt8>, from: Int, to: Int) -> [Match] {
+private func findMatches(_ data: UnsafePointer<UInt8>, from: Int, to: Int, profile: FastCDCProfile) -> [Match] {
     var found: [Match] = []
     fastCDCGear.withUnsafeBufferPointer { table in
         let gear = table.baseAddress!
-        let mask = FastCDC.looseMask
+        let mask = profile.looseMask
+        let strict = profile.strictMask
         var hash: UInt64 = 0
         for i in (from - gearWindow)..<from {
             hash = roll(hash, data[i], gear)
@@ -368,14 +418,14 @@ private func findMatches(_ data: UnsafePointer<UInt8>, from: Int, to: Int) -> [M
                 h2 = roll(h2, block[step + 2 * stride], gear)
                 h3 = roll(h3, block[step + 3 * stride], gear)
                 if h0 & mask == 0 || h1 & mask == 0 || h2 & mask == 0 || h3 & mask == 0 {
-                    noteFour(&found, at + step, h0, h1, h2, h3)
+                    noteFour(&found, at + step, h0, h1, h2, h3, strict: strict, loose: mask)
                 }
                 h0 = roll(h0, block[step + 1], gear)
                 h1 = roll(h1, block[step + stride + 1], gear)
                 h2 = roll(h2, block[step + 2 * stride + 1], gear)
                 h3 = roll(h3, block[step + 3 * stride + 1], gear)
                 if h0 & mask == 0 || h1 & mask == 0 || h2 & mask == 0 || h3 & mask == 0 {
-                    noteFour(&found, at + step + 1, h0, h1, h2, h3)
+                    noteFour(&found, at + step + 1, h0, h1, h2, h3, strict: strict, loose: mask)
                 }
                 step += 2
             }
@@ -385,7 +435,7 @@ private func findMatches(_ data: UnsafePointer<UInt8>, from: Int, to: Int) -> [M
         while at < to {
             hash = roll(hash, data[at], gear)
             if hash & mask == 0 {
-                found.append(Match(at: at, strict: hash & FastCDC.strictMask == 0))
+                found.append(Match(at: at, strict: hash & strict == 0))
             }
             at += 1
         }
@@ -399,9 +449,18 @@ private func findMatches(_ data: UnsafePointer<UInt8>, from: Int, to: Int) -> [M
 /// first stretch and at the same place in each of the others. Matches are
 /// rare, so this is kept out of the loop that looks for them.
 @inline(never)
-private func noteFour(_ found: inout [Match], _ at: Int, _ h0: UInt64, _ h1: UInt64, _ h2: UInt64, _ h3: UInt64) {
-    for (place, hash) in [h0, h1, h2, h3].enumerated() where hash & FastCDC.looseMask == 0 {
-        found.append(Match(at: at + place * stride, strict: hash & FastCDC.strictMask == 0))
+private func noteFour(
+    _ found: inout [Match],
+    _ at: Int,
+    _ h0: UInt64,
+    _ h1: UInt64,
+    _ h2: UInt64,
+    _ h3: UInt64,
+    strict: UInt64,
+    loose: UInt64
+) {
+    for (place, hash) in [h0, h1, h2, h3].enumerated() where hash & loose == 0 {
+        found.append(Match(at: at + place * stride, strict: hash & strict == 0))
     }
 }
 
@@ -409,20 +468,26 @@ private func noteFour(_ found: inout [Match], _ at: Int, _ h0: UInt64, _ h1: UIn
 /// the matches that were found ahead. `rest` begins `start` bytes into the data
 /// that `matches` were found in. `next` is the first match that may lie in this
 /// chunk, and is moved on past each one that is behind it.
-private func boundaryFrom(_ rest: UnsafeRawBufferPointer, start: Int, matches: [Match], next: inout Int) -> Int {
+private func boundaryFrom(
+    _ rest: UnsafeRawBufferPointer,
+    start: Int,
+    matches: [Match],
+    next: inout Int,
+    profile: FastCDCProfile
+) -> Int {
     let n = rest.count
-    if n <= FastCDC.minSize {
+    if n <= profile.minSize {
         return n
     }
-    let limit = min(n, FastCDC.maxSize)
-    let normal = min(FastCDC.targetSize, limit)
+    let limit = min(n, profile.maxSize)
+    let normal = min(profile.targetSize, limit)
     // Over the first 63 hashed bytes the hash holds fewer than 64 bytes, so
     // there it depends on where the chunk began, and is rolled here.
-    let whole = min(firstWholeHash, limit)
+    let whole = min(profile.firstWholeHash, limit)
     var h: UInt64 = 0
-    for i in FastCDC.minSize..<whole {
+    for i in profile.minSize..<whole {
         h = (h &<< 1) &+ fastCDCGear[Int(rest[i])]
-        if h & (i < normal ? FastCDC.strictMask : FastCDC.looseMask) == 0 {
+        if h & (i < normal ? profile.strictMask : profile.looseMask) == 0 {
             return i + 1
         }
     }
@@ -445,33 +510,82 @@ private func boundaryFrom(_ rest: UnsafeRawBufferPointer, start: Int, matches: [
 }
 
 /// How a tree's files are split into chunks.
-public struct Chunking: Hashable, Sendable, CustomStringConvertible {
-    /// The size of every chunk but a file's last, or nil for fastcdc-v1.
-    public let fixedSize: UInt32?
-
-    private init(fixedSize: UInt32?) {
-        self.fixedSize = fixedSize
+///
+/// `.fastCDCv1` (512 KiB min / 2 MiB target / 8 MiB max) is the **standard
+/// default** for maximum deduplication across the network. `.fastCDC256kV1`
+/// (64 KiB min / 256 KiB target / 2 MiB max) is strictly a **backup for poor
+/// or constrained connections** (just like `HashAlg.sha3_512` is a backup to
+/// `HashAlg.sha256`). `.fixed(_:)` is for tests and refused on intake by
+/// default.
+public struct Chunking: Hashable, Sendable, Codable, CustomStringConvertible {
+    enum Mode: Hashable, Sendable {
+        case fastCDCv1
+        case fastCDC256kV1
+        case fixed(UInt32)
     }
 
-    /// By content: chunks of more than 512 KiB, about 2 MiB on average, and
-    /// 8 MiB at most. Only a file's last chunk may be smaller.
-    public static let fastCDCv1 = Chunking(fixedSize: nil)
+    let mode: Mode
+
+    private init(mode: Mode) {
+        self.mode = mode
+    }
+
+    /// The size of every chunk but a file's last, or nil for content-defined
+    /// chunking (`fastcdc-v1` or `fastcdc-256k-v1`).
+    public var fixedSize: UInt32? {
+        if case let .fixed(size) = mode {
+            return size
+        }
+        return nil
+    }
+
+    /// Standard default content-defined chunking (`fastcdc-v1`): chunks of
+    /// more than 512 KiB, about 2 MiB on average, and 8 MiB at most. Use this
+    /// by default for maximum deduplication across the network.
+    public static let fastCDCv1 = Chunking(mode: .fastCDCv1)
+
+    /// Backup content-defined chunking (`fastcdc-256k-v1`) for poor or
+    /// constrained connections: chunks of more than 64 KiB, about 256 KiB on
+    /// average, and 2 MiB at most. Uses the exact same frozen gear table as
+    /// `.fastCDCv1`. Keep `.fastCDCv1` as the default whenever bandwidth allows
+    /// so files deduplicate uniformly.
+    public static let fastCDC256kV1 = Chunking(mode: .fastCDC256kV1)
 
     /// Every chunk but a file's last holds exactly `size` bytes, of 1 byte to
     /// 8 MiB. For tests.
     public static func fixed(_ size: UInt32) throws -> Chunking {
-        guard size >= 1, Int(size) <= Scionic.maxChunkBytes else {
+        guard size >= 1, size <= UInt32(Scionic.maxChunkBytes) else {
             throw invalid("a fixed chunk size is not 1 byte to 8 MiB")
         }
-        return Chunking(fixedSize: size)
+        return Chunking(mode: .fixed(size))
     }
 
-    /// How a record says this: `fastcdc-v1`, or `fixed-` and the size.
-    public var tag: String {
-        if let size = fixedSize {
-            return "fixed-\(size)"
+    /// Whether this chunking profile is content-defined (`.fastCDCv1` or
+    /// `.fastCDC256kV1`), as opposed to test-only `.fixed(_:)`.
+    public var isContentDefined: Bool {
+        switch mode {
+        case .fastCDCv1, .fastCDC256kV1: return true
+        case .fixed: return false
         }
-        return Scionic.chunkingFastCDCv1
+    }
+
+    /// The largest chunk byte length allowed by this chunking profile.
+    public var maxChunkBytes: Int {
+        switch mode {
+        case .fastCDCv1: return FastCDC.maxSize
+        case .fastCDC256kV1: return FastCDC.maxSize256k
+        case let .fixed(size): return Int(size)
+        }
+    }
+
+    /// How a record says this: `fastcdc-v1`, `fastcdc-256k-v1`, or `fixed-` and
+    /// the size.
+    public var tag: String {
+        switch mode {
+        case .fastCDCv1: return Scionic.chunkingFastCDCv1
+        case .fastCDC256kV1: return Scionic.chunkingFastCDC256kV1
+        case let .fixed(size): return "fixed-\(size)"
+        }
     }
 
     /// Reads what a record says. A size is written in digits with no zero in
@@ -480,6 +594,10 @@ public struct Chunking: Hashable, Sendable, CustomStringConvertible {
         let unknown = invalid("a record names a way of chunking that is not known")
         if tag.elementsEqual(Scionic.chunkingFastCDCv1.utf8) {
             self = .fastCDCv1
+            return
+        }
+        if tag.elementsEqual(Scionic.chunkingFastCDC256kV1.utf8) {
+            self = .fastCDC256kV1
             return
         }
         let prefix = Array("fixed-".utf8)
@@ -500,15 +618,35 @@ public struct Chunking: Hashable, Sendable, CustomStringConvertible {
 
     public var description: String { tag }
 
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let text = try container.decode(String.self)
+        do {
+            self = try Chunking(tag: text.utf8)
+        } catch {
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "\(error)"
+            )
+        }
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(tag)
+    }
+
     /// Whether a chunk of `length` bytes fits, as a file's last chunk or as one
     /// before it.
     public func checkLength(_ length: UInt32, isLast: Bool) throws {
-        let length = Int(length)
         let fits: Bool
-        if let size = fixedSize.map(Int.init) {
+        switch mode {
+        case .fastCDCv1:
+            fits = (1...UInt32(FastCDC.maxSize)).contains(length) && (isLast || length > UInt32(FastCDC.minSize))
+        case .fastCDC256kV1:
+            fits = (1...UInt32(FastCDC.maxSize256k)).contains(length) && (isLast || length > UInt32(FastCDC.minSize256k))
+        case let .fixed(size):
             fits = isLast ? (1...size).contains(length) : length == size
-        } else {
-            fits = (1...FastCDC.maxSize).contains(length) && (isLast || length > FastCDC.minSize)
         }
         guard fits else {
             throw invalid("a chunk has a length that the tree's way of chunking does not give")
@@ -520,11 +658,15 @@ public struct Chunking: Hashable, Sendable, CustomStringConvertible {
         if size == 0 {
             return (0, 0)
         }
-        if let chunk = fixedSize {
+        switch mode {
+        case .fastCDCv1:
+            return ((size - 1) / UInt64(FastCDC.maxSize) + 1, (size - 1) / (UInt64(FastCDC.minSize) + 1) + 1)
+        case .fastCDC256kV1:
+            return ((size - 1) / UInt64(FastCDC.maxSize256k) + 1, (size - 1) / (UInt64(FastCDC.minSize256k) + 1) + 1)
+        case let .fixed(chunk):
             let count = (size - 1) / UInt64(chunk) + 1
             return (count, count)
         }
-        return ((size - 1) / UInt64(FastCDC.maxSize) + 1, (size - 1) / (UInt64(FastCDC.minSize) + 1) + 1)
     }
 
     /// Whether a file of `size` bytes can have `count` chunks.
@@ -542,7 +684,9 @@ public struct Chunking: Hashable, Sendable, CustomStringConvertible {
     /// builder cuts the same bytes at the same places.
     public func cutLengths(_ data: UnsafeRawBufferPointer) -> [Int] {
         var lengths: [Int] = []
-        if let size = fixedSize.map(Int.init) {
+        switch mode {
+        case let .fixed(rawSize):
+            let size = Int(rawSize)
             var offset = 0
             while offset < data.count {
                 let length = min(size, data.count - offset)
@@ -550,15 +694,25 @@ public struct Chunking: Hashable, Sendable, CustomStringConvertible {
                 offset += length
             }
             return lengths
+        case .fastCDCv1:
+            lengths.reserveCapacity(data.count / FastCDC.targetSize + 1)
+            var offset = 0
+            while offset < data.count {
+                let length = fastCDCBoundary(UnsafeRawBufferPointer(rebasing: data[offset...]), profile: .v1)
+                lengths.append(length)
+                offset += length
+            }
+            return lengths
+        case .fastCDC256kV1:
+            lengths.reserveCapacity(data.count / FastCDC.targetSize256k + 1)
+            var offset = 0
+            while offset < data.count {
+                let length = fastCDCBoundary(UnsafeRawBufferPointer(rebasing: data[offset...]), profile: .v256k)
+                lengths.append(length)
+                offset += length
+            }
+            return lengths
         }
-        lengths.reserveCapacity(data.count / FastCDC.targetSize + 1)
-        var offset = 0
-        while offset < data.count {
-            let length = fastCDCBoundary(UnsafeRawBufferPointer(rebasing: data[offset...]))
-            lengths.append(length)
-            offset += length
-        }
-        return lengths
     }
 
     /// Cuts `data` into chunks: parts of `data`, in order, and nothing copied.
@@ -628,13 +782,18 @@ final class StreamChunker {
     ) throws {
         let longest: Int
         let room: Int
-        if let size = chunking.fixedSize.map(Int.init) {
+        switch chunking.mode {
+        case .fastCDCv1:
+            longest = FastCDC.maxSize
+            room = max(asked, FastCDC.maxSize)
+        case .fastCDC256kV1:
+            longest = FastCDC.maxSize256k
+            room = max(asked, FastCDC.maxSize256k)
+        case let .fixed(rawSize):
+            let size = Int(rawSize)
             longest = size
             let (most, overflow) = size.multipliedReportingOverflow(by: fixedChunksAtATime)
             room = max(min(asked, overflow ? Int.max : most), size)
-        } else {
-            longest = FastCDC.maxSize
-            room = max(asked, FastCDC.maxSize)
         }
         var filled = 0
         var ended = false
@@ -661,7 +820,15 @@ final class StreamChunker {
                 if !ended && rest.count < longest {
                     break // not settled: fill the window again first
                 }
-                let length = chunking.fixedSize == nil ? fastCDCBoundary(rest) : min(rest.count, longest)
+                let length: Int
+                switch chunking.mode {
+                case .fastCDCv1:
+                    length = fastCDCBoundary(rest, profile: .v1)
+                case .fastCDC256kV1:
+                    length = fastCDCBoundary(rest, profile: .v256k)
+                case .fixed:
+                    length = min(rest.count, longest)
+                }
                 chunks.append(UnsafeRawBufferPointer(rebasing: rest[0..<length]))
                 start += length
             }

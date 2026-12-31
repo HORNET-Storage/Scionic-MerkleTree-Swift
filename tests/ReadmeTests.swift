@@ -219,8 +219,93 @@ final class ReadmeTests: XCTestCase {
         // The check has teeth: a line that no file has is found out, and so are
         // lines out of their order.
         let quickStart = sources["QuickStart.swift"] ?? []
-        XCTAssertTrue(inOrder(["let store = MemoryStore()", "print(root) // bafkrei..."], quickStart))
+        XCTAssertTrue(inOrder(["let store = MemoryStore()", "print(root) // nsci1qyf..."], quickStart))
         XCTAssertFalse(inOrder(["let store = MemoryStore()", "no file has this line"], quickStart))
-        XCTAssertFalse(inOrder(["print(root) // bafkrei...", "let store = MemoryStore()"], quickStart))
+        XCTAssertFalse(inOrder(["print(root) // nsci1qyf...", "let store = MemoryStore()"], quickStart))
+    }
+
+    func testPublic300APISurfaceCompilesAndWorksWithoutTestableImport() throws {
+        // This file imports `ScionicMerkleTree` without `@testable`, so every
+        // symbol used here is guaranteed public to external callers.
+        XCTAssertEqual(Scionic.reservedExtraPrefix, "scionic.")
+        XCTAssertEqual(Scionic.rootHRP, "nsci")
+        XCTAssertEqual(Scionic.rootVersion, 0x01)
+        XCTAssertEqual(Scionic.chunkingFastCDCv1, "fastcdc-v1")
+        XCTAssertEqual(Scionic.chunkingFastCDC256kV1, "fastcdc-256k-v1")
+        XCTAssertEqual(Scionic.bundleIndexMagic, Array("SCIONIDX".utf8))
+        XCTAssertEqual(Scionic.bundleTrailerBytes, 28)
+        XCTAssertEqual(Refusal.notSupported.rawValue, 3)
+
+        let store = MemoryStore()
+        let builder = Builder(store: store, chunking: .fastCDC256kV1, hash: .sha3_512)
+        let file = try builder.file(bytes: Array("hello scionic 3.0.0".utf8))
+        let root = try builder.finish(top: file)
+
+        // Nostr-native nsci1... Bech32 text & binary root helpers.
+        XCTAssertTrue(root.text.hasPrefix("nsci1qy2"))
+        XCTAssertEqual(root.text.utf8.count, 117)
+        XCTAssertEqual(root.bytes.count, 66)
+        XCTAssertEqual(try Root(text: root.text), root)
+        XCTAssertEqual(try Root(bytes: root.bytes), root)
+
+        // Unified indexed bundle + BundleStore random access without unpacking.
+        let bundle = MemorySink()
+        try exportBundle(store, root, to: bundle)
+        let archive = try BundleStore(bytes: bundle.bytes)
+        XCTAssertEqual(archive.root, root)
+        XCTAssertEqual(archive.alg, .sha3_512)
+        XCTAssertGreaterThan(archive.entryCount, 0)
+        _ = try verify(archive, root)
+        archive.close()
+
+        // Negentropy single-file sync helper.
+        let fileDest = MemoryStore()
+        let list = try fetchFile(fileDest, file, chunking: .fastCDC256kV1, from: Responder(store))
+        XCTAssertEqual(list.target, file)
+        XCTAssertEqual(try readFile(fileDest, file), Array("hello scionic 3.0.0".utf8))
+
+        // F-24: bounded readFile.
+        XCTAssertEqual(try readFile(store, file, maxBytes: 19), Array("hello scionic 3.0.0".utf8))
+        XCTAssertThrowsError(try readFile(store, file, maxBytes: 18))
+
+        // D1: IntakeOptions & VerifyOptions defaults and explicit opt-in.
+        XCTAssertFalse(IntakeOptions().allowFixedChunking)
+        XCTAssertTrue(IntakeOptions(allowFixedChunking: true).allowFixedChunking)
+        XCTAssertFalse(VerifyOptions().allowFixedChunking)
+        XCTAssertTrue(VerifyOptions(allowFixedChunking: true).allowFixedChunking)
+
+        // D6: Codable roundtrip on Root, Hash, HashAlg, Chunking.
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        XCTAssertEqual(try decoder.decode(Root.self, from: encoder.encode(root)), root)
+        XCTAssertEqual(try decoder.decode(Hash.self, from: encoder.encode(file.hash)), file.hash)
+        XCTAssertEqual(try decoder.decode(HashAlg.self, from: encoder.encode(HashAlg.sha3_512)), .sha3_512)
+        XCTAssertEqual(try decoder.decode(Chunking.self, from: encoder.encode(Chunking.fastCDCv1)), .fastCDCv1)
+        XCTAssertEqual(try decoder.decode(Chunking.self, from: encoder.encode(Chunking.fastCDC256kV1)), .fastCDC256kV1)
+
+        // D4: @nonexhaustive external switches require @unknown default.
+        let frame = try Frame(decoding: [0x27, Refusal.notSupported.rawValue])
+        switch frame {
+        case .record, .folderList, .fileList, .chunk, .fileBranch, .folderBranch, .have:
+            XCTFail("expected refusal frame")
+        case let .refused(why):
+            switch why {
+            case .notHeld, .outOfRange:
+                XCTFail("expected notSupported")
+            case .notSupported:
+                break
+            @unknown default:
+                XCTFail("unexpected refusal")
+            }
+        @unknown default:
+            XCTFail("unexpected frame")
+        }
+        let request = try Request(decoding: Request.record(root).encode())
+        switch request {
+        case .record, .folder, .folderBranch, .folderName, .file, .fileBranch, .fileBytes, .chunks, .chunk, .have:
+            break
+        @unknown default:
+            XCTFail("unexpected request")
+        }
     }
 }

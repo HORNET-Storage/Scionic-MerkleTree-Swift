@@ -35,7 +35,7 @@ public enum ScionicError: Error, Sendable, CustomStringConvertible {
     case stream(operation: String, failure: any Error)
     /// Bytes that are not a well-formed thing of the format.
     case invalidData(String)
-    case invalidBase32
+    case invalidBech32
     case invalidHex
     /// Text that is not a root.
     case invalidRoot(String)
@@ -78,8 +78,8 @@ public enum ScionicError: Error, Sendable, CustomStringConvertible {
             return "failed to \(operation): \(failure)"
         case let .invalidData(detail):
             return "malformed: \(detail)"
-        case .invalidBase32:
-            return "not lowercase base32"
+        case .invalidBech32:
+            return "not lowercase Bech32"
         case .invalidHex:
             return "not lowercase hex of the right length"
         case let .invalidRoot(value):
@@ -124,7 +124,7 @@ public enum ScionicError: Error, Sendable, CustomStringConvertible {
 
 /// Text as it is shown inside an error: in quotes, and no longer than 120
 /// characters, so that an error never carries a whole input while still showing
-/// a full SHA3-512 CID.
+/// a full SHA3-512 root.
 func quoted(_ text: String) -> String {
     "\"" + String(text.prefix(120)) + "\""
 }

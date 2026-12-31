@@ -36,10 +36,20 @@ public enum Scionic {
     /// its fixed part (for SHA3-512), the longest name, and extra data that is
     /// as full as it can be.
     public static let maxEntryBytes = HashAlg.sha3_512.maxEntryBytes
+    /// Human-readable Bech32 prefix for a Scionic root (`nsci1...`).
+    public static let rootHRP = "nsci"
+    /// Binary version byte of a Scionic root payload (`[0x01, alg, digest...]`).
+    public static let rootVersion: UInt8 = 0x01
     /// The extra value of a record that says how the tree's files were chunked.
     public static let chunkingKey = "chunking"
     /// The extra value of a record that says when the tree was built.
     public static let timestampKey = "timestamp"
-    /// How a tree says that its files were chunked by content.
+    /// Extra-data key prefix reserved for future specification keys.
+    public static let reservedExtraPrefix = "scionic."
+    /// Standard default content-defined chunking profile (512 KiB min, 2 MiB
+    /// target, 8 MiB max) for maximum deduplication across the network.
     public static let chunkingFastCDCv1 = "fastcdc-v1"
+    /// Backup content-defined chunking profile (64 KiB min, 256 KiB target,
+    /// 2 MiB max) for poor or constrained connections.
+    public static let chunkingFastCDC256kV1 = "fastcdc-256k-v1"
 }

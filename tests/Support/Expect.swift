@@ -8,7 +8,7 @@ extension ScionicError {
         case .io: return "io"
         case .stream: return "stream"
         case .invalidData: return "invalidData"
-        case .invalidBase32: return "invalidBase32"
+        case .invalidBech32: return "invalidBech32"
         case .invalidHex: return "invalidHex"
         case .invalidRoot: return "invalidRoot"
         case .invalidName: return "invalidName"

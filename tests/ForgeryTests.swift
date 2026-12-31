@@ -48,7 +48,7 @@ func fetchTampered(
     _ tamper: @escaping ([UInt8], [[UInt8]]) -> [[UInt8]]
 ) throws -> (result: Result<Summary, any Error>, dest: MemoryStore) {
     let dest = MemoryStore()
-    let result = Result { try fetch(dest, root, from: TestPeer(source, tamper: tamper)) }
+    let result = Result { try fetchFixed(dest, root, from: TestPeer(source, tamper: tamper)) }
     try assertOnlyFrom(dest, source, file: file, line: line)
     return (result, dest)
 }
@@ -83,7 +83,7 @@ final class ForgeryTests: XCTestCase {
                     return frames
                 }
                 XCTAssertNotNil(failure(result), "frame \(target), place \(place)")
-                assertFails(try verify(dest, root))
+                assertFails(try verifyFixed(dest, root))
             }
         }
     }
@@ -186,7 +186,7 @@ final class ForgeryTests: XCTestCase {
         let peer = TestPeer(source) { request, frames in
             request[0] == 0x33 ? [Oracle.folderBranchFrame(four, 3, 4)] : frames
         }
-        let remote = try Remote(peer: peer, root: root)
+        let remote = try openRemoteFixed(peer: peer, root: root)
         assertFails(try remote.entry(weights, name: "zz-made-up"))
         assertFails(try remote.lookup("weights/zz-made-up"))
 
@@ -243,7 +243,7 @@ final class ForgeryTests: XCTestCase {
                     let peer = ScriptedPeer { request in
                         request[0] == 0x30 ? [record] : [forged]
                     }
-                    let remote = try Remote(peer: peer, root: root)
+                    let remote = try openRemoteFixed(peer: peer, root: root)
                     let atItsPlace = list.placeOf(name) == UInt64(place)
                     let honestAnswer = isPlain && atItsPlace
                     let unchanged = !isPlain && entries[place].name == Array(name.utf8)
@@ -271,7 +271,7 @@ final class ForgeryTests: XCTestCase {
         let peer = TestPeer(source) { request, frames in
             request[0] == 0x36 ? [elsewhere] : frames
         }
-        let remote = try Remote(peer: peer, root: root)
+        let remote = try openRemoteFixed(peer: peer, root: root)
         let out = BytesSink()
         assertFails(try remote.read(model, offset: 100, length: 40, to: out), "notWanted")
         XCTAssertTrue(out.bytes.isEmpty)
@@ -324,7 +324,7 @@ final class ForgeryTests: XCTestCase {
         let odd = try builder.file(bytes: listBytes)
         let oddRoot = try builder.finish(top: odd)
         let dest = MemoryStore()
-        try fetch(dest, oddRoot, from: TestPeer(store))
+        try fetchFixed(dest, oddRoot, from: TestPeer(store))
         let plain = Hash.sha256(listBytes)
         XCTAssertTrue(try dest.has(.chunk, plain))
         XCTAssertFalse(try dest.has(.fileList, plain))
@@ -363,7 +363,7 @@ final class ForgeryTests: XCTestCase {
                 }
                 return shardChunks
             }
-            let remote = try Remote(peer: peer, root: root)
+            let remote = try openRemoteFixed(peer: peer, root: root)
             let out = BytesSink()
             assertFails(try remote.read(model, offset: 0, length: 64, to: out), nil, "swap: \(swap)")
             XCTAssertTrue(out.bytes.isEmpty, "no byte of another chunk is handed out")
@@ -374,7 +374,7 @@ final class ForgeryTests: XCTestCase {
         let peer = TestPeer(source) { request, frames in
             request[0] == 0x36 ? [otherBranch] : frames
         }
-        let remote = try Remote(peer: peer, root: root)
+        let remote = try openRemoteFixed(peer: peer, root: root)
         let out = BytesSink()
         assertFails(try remote.read(model, offset: 0, length: 64, to: out))
         XCTAssertTrue(out.bytes.isEmpty)
@@ -392,11 +392,11 @@ final class ForgeryTests: XCTestCase {
         XCTAssertEqual(failure(result)?.caseName, "hashMismatch")
         XCTAssertEqual(try contents(dest), [], "nothing is kept")
 
-        assertFails(try Remote(peer: TestPeer(source) { _, _ in [otherRecord] }, root: root), "hashMismatch")
+        assertFails(try openRemoteFixed(peer: TestPeer(source) { _, _ in [otherRecord] }, root: root), "hashMismatch")
         // The record that was asked for, with one of its totals changed.
         var changed = try kept(source, .record, root.hash)
         changed[46] ^= 1
-        assertFails(try Remote(peer: TestPeer(source) { _, _ in [changed] }, root: root))
+        assertFails(try openRemoteFixed(peer: TestPeer(source) { _, _ in [changed] }, root: root))
     }
 
     func testNothingIsKeptBeforeItIsTiedToTheRoot() throws {
@@ -414,11 +414,11 @@ final class ForgeryTests: XCTestCase {
         let dest = MemoryStore()
         func refused(_ frame: [UInt8], _ what: String) throws {
             let before = try contents(dest)
-            assertFails(try Intake(store: dest, root: root).accept(frame), "notWanted", what)
+            assertFails(try intakeFixed(store: dest, root: root).accept(frame), "notWanted", what)
             XCTAssertEqual(try contents(dest), before, "\(what): something was kept")
         }
         func taken(_ frame: [UInt8], _ what: String) throws {
-            let intake = try Intake(store: dest, root: root)
+            let intake = try intakeFixed(store: dest, root: root)
             XCTAssertTrue(try intake.accept(frame).kept, what)
             // The same thing again is passed over, and not kept twice.
             let before = try contents(dest)
@@ -430,11 +430,11 @@ final class ForgeryTests: XCTestCase {
         for (frame, what) in [(topList, "the top folder"), (readmeList, "a file's list"), (readmeChunk, "a chunk")] {
             try refused(frame, what)
         }
-        XCTAssertNil(try Intake(store: dest, root: root).record)
+        XCTAssertNil(try intakeFixed(store: dest, root: root).record)
         try taken(record, "the record")
         // The record's totals are there to be looked at before anything more is
         // taken.
-        let intake = try Intake(store: dest, root: root)
+        let intake = try intakeFixed(store: dest, root: root)
         XCTAssertEqual(intake.record?.totals.chunks, 76)
         XCTAssertEqual(intake.outstanding, 1, "the top folder")
 
@@ -452,23 +452,25 @@ final class ForgeryTests: XCTestCase {
         try taken(readmeChunk, "a chunk")
 
         try assertOnlyFrom(dest, source)
-        assertFails(try Intake(store: dest, root: root).finish(), "missing")
+        assertFails(try intakeFixed(store: dest, root: root).finish(), "missing")
 
         // A bundle with a made-up chunk in it is refused where the chunk comes, be
         // the chunk as long as a chunk of this tree or longer.
         let bundle = BytesSink()
         try exportBundle(source, root, to: bundle)
+        let indexOffset = bundle.bytes[(bundle.bytes.count - 16)..<(bundle.bytes.count - 8)].reduce(UInt64(0)) { $0 << 8 | UInt64($1) }
+        let framesEnd = Int(indexOffset - 12)
         let shortChunk = Oracle.frame(FrameTag.chunk, bytes("not of this tree"))
         for chunk in [shortChunk, madeUpChunk] {
-            let extra = bundle.bytes + u32be(UInt32(chunk.count)) + chunk
+            let extra = Array(bundle.bytes[..<framesEnd]) + u32be(UInt32(chunk.count)) + chunk + Array(bundle.bytes[framesEnd...])
             let fresh = MemoryStore()
-            assertFails(try importBundle(fresh, root, from: BytesSource(extra)), "notWanted")
+            assertFails(try importBundleFixed(fresh, root, from: BytesSource(extra)), "notWanted")
             try assertOnlyFrom(fresh, source)
         }
         // And one whose first list comes before its record.
         let early = Array(bundle.bytes[..<8]) + u32be(UInt32(topList.count)) + topList + Array(bundle.bytes[8...])
         let fresh = MemoryStore()
-        assertFails(try importBundle(fresh, root, from: BytesSource(early)))
+        assertFails(try importBundleFixed(fresh, root, from: BytesSource(early)))
         XCTAssertEqual(try contents(fresh), [])
     }
 
@@ -489,14 +491,14 @@ final class ForgeryTests: XCTestCase {
             try swapIn(source, kind, hash, wrong)
             // One set of checks: the same forgery is refused in the store that
             // holds it, and by whoever fetches from that store.
-            assertFails(try verify(source, root), nil, "\(kind)")
+            assertFails(try verifyFixed(source, root), nil, "\(kind)")
             let dest = MemoryStore()
-            assertFails(try fetch(dest, root, from: TestPeer(source)), nil, "\(kind)")
+            assertFails(try fetchFixed(dest, root, from: TestPeer(source)), nil, "\(kind)")
             try assertClean(dest)
             XCTAssertFalse(try dest.has(kind, hash), "\(kind): the forged part was kept")
             try swapIn(source, kind, hash, honest)
         }
-        _ = try verify(source, root)
+        _ = try verifyFixed(source, root)
     }
 
     func testAFileNeverComesBackShort() throws {
@@ -513,7 +515,7 @@ final class ForgeryTests: XCTestCase {
         var out = BytesSink()
         assertFails(try readFile(dest, model, to: out), "missing")
         XCTAssertTrue(out.bytes.isEmpty, "an error, and never a shorter file")
-        assertFails(try verify(dest, root))
+        assertFails(try verifyFixed(dest, root))
 
         // The last chunk, one byte short.
         (result, _) = try fetchTampered(source, root) { _, frames in
@@ -527,7 +529,7 @@ final class ForgeryTests: XCTestCase {
             frames.map { $0[0] == FrameTag.chunk && Hash.sha256(Array($0[1...])) == last.hash ? [FrameTag.chunk] : $0 }
         }
         XCTAssertEqual(failure(result)?.caseName, "invalidData")
-        let emptied = try Remote(peer: TestPeer(source) { request, frames in request[0] == 0x37 ? [[FrameTag.chunk]] + frames.dropFirst() : frames }, root: root)
+        let emptied = try openRemoteFixed(peer: TestPeer(source) { request, frames in request[0] == 0x37 ? [[FrameTag.chunk]] + frames.dropFirst() : frames }, root: root)
         out = BytesSink()
         assertFails(try emptied.read(model, offset: 0, length: 1_000, to: out), "invalidData")
         XCTAssertTrue(out.bytes.isEmpty)
@@ -544,14 +546,14 @@ final class ForgeryTests: XCTestCase {
         }
         XCTAssertEqual(failure(result)?.caseName, "notWanted")
         let shorterBranch = Oracle.fileBranchFrame(Array(shorter), 0, 62)
-        var remote = try Remote(peer: TestPeer(source) { request, frames in request[0] == 0x36 ? [shorterBranch] : frames }, root: root)
+        var remote = try openRemoteFixed(peer: TestPeer(source) { request, frames in request[0] == 0x36 ? [shorterBranch] : frames }, root: root)
         out = BytesSink()
         assertFails(try remote.read(model, offset: 0, length: 1_000, to: out))
         XCTAssertTrue(out.bytes.isEmpty)
 
         // A peer that sends fewer chunks than a stretch needs, and then none.
         var sent = 0
-        remote = try Remote(
+        remote = try openRemoteFixed(
             peer: TestPeer(source) { request, frames in
                 if request[0] != 0x37 {
                     return frames
@@ -584,7 +586,7 @@ final class ForgeryTests: XCTestCase {
             // Whole, the list is refused as soon as it is read.
             let whole = Oracle.frame(FrameTag.folderList, Oracle.folderListBytes(entries))
             let dest = MemoryStore()
-            let intake = try Intake(store: dest, root: root)
+            let intake = try intakeFixed(store: dest, root: root)
             _ = try intake.accept(record)
             assertFails(try intake.accept(whole), "invalidData", "\(names)")
             XCTAssertEqual(dest.count(.folderList), 0)
@@ -598,7 +600,7 @@ final class ForgeryTests: XCTestCase {
                     let peer = ScriptedPeer { request in
                         request[0] == 0x30 ? [record] : [Oracle.folderBranchFrame(entries, shown, shown + 1)]
                     }
-                    let remote = try Remote(peer: peer, root: root)
+                    let remote = try openRemoteFixed(peer: peer, root: root)
                     // An answer that the name is not there counts as one too.
                     if let answer = Result(catching: { try remote.entry(folder, name: name) }).ok {
                         accepted.append((shown, answer?.hash))
@@ -681,7 +683,7 @@ final class ForgeryTests: XCTestCase {
             let forged = try Record(top: record.top, totals: totals, chunking: record.chunking)
             try source.put(.record, forged.root.hash, forged.encode())
             let dest = MemoryStore()
-            if case let .totalsMismatch(named, _, _)? = assertFails(try fetch(dest, forged.root, from: TestPeer(source)), "totalsMismatch", "\(totals)") {
+            if case let .totalsMismatch(named, _, _)? = assertFails(try fetchFixed(dest, forged.root, from: TestPeer(source)), "totalsMismatch", "\(totals)") {
                 XCTAssertEqual(named, field)
             }
             try assertClean(dest)
@@ -697,7 +699,7 @@ final class ForgeryTests: XCTestCase {
             inner = try builder.folder([Entry(name: "d", target: inner)])
         }
         let deepestAllowed = try builder.finish(top: inner)
-        let totals = try verify(source, deepestAllowed).record.totals
+        let totals = try verifyFixed(source, deepestAllowed).record.totals
 
         // One folder more, and a record for it written without the builder.
         let over = try FolderList(alg: .sha256, entries: [Entry(name: "d", target: inner)])
@@ -714,18 +716,18 @@ final class ForgeryTests: XCTestCase {
             }
             XCTFail("\(String(describing: error))")
         }
-        tooDeep(assertFails(try verify(source, forgedRoot)))
-        tooDeep(assertFails(try fetch(MemoryStore(), forgedRoot, from: TestPeer(source))))
+        tooDeep(assertFails(try verifyFixed(source, forgedRoot)))
+        tooDeep(assertFails(try fetchFixed(MemoryStore(), forgedRoot, from: TestPeer(source))))
         let bundle = BytesSink()
         try exportBundle(source, forgedRoot, to: bundle)
-        tooDeep(assertFails(try importBundle(MemoryStore(), forgedRoot, from: BytesSource(bundle.bytes))))
+        tooDeep(assertFails(try importBundleFixed(MemoryStore(), forgedRoot, from: BytesSource(bundle.bytes))))
         let temp = try TempDir("forge-deep")
         tooDeep(assertFails(try writeToDisk(source, forgedRoot, to: temp.join("never-written"))))
         XCTAssertFalse(FileManager.default.fileExists(atPath: temp.join("never-written")))
         tooDeep(assertFails(try lookup(source, forgedRoot, path: Array(repeating: "d", count: 130).joined(separator: "/"))))
 
         // The deepest tree that a tree may be is taken, and found to its bottom.
-        try fetch(MemoryStore(), deepestAllowed, from: TestPeer(source))
+        try fetchFixed(MemoryStore(), deepestAllowed, from: TestPeer(source))
         XCTAssertNotNil(try lookup(source, deepestAllowed, path: String(repeating: "d/", count: 127) + "file"))
     }
 
@@ -781,7 +783,7 @@ final class ForgeryTests: XCTestCase {
 
         let responder = Responder(source)
         let dest = MemoryStore()
-        _ = try Intake(store: dest, root: root).accept(record)
+        _ = try intakeFixed(store: dest, root: root).accept(record)
         for frame in forged {
             // None of these may crash, whatever they are given. What they answer is
             // held to account by the tests beside this one.
@@ -807,10 +809,10 @@ final class ForgeryTests: XCTestCase {
             _ = try? Chunking(tag: frame)
             _ = try? checkName(String(decoding: frame, as: UTF8.self))
             _ = try? responder.answer(frame) { _ in }
-            _ = try? Intake(store: dest, root: root).accept(frame)
+            _ = try? intakeFixed(store: dest, root: root).accept(frame)
             let bundle = Scionic.bundleMagic + u32be(UInt32(frame.count)) + frame
-            _ = try? importBundle(MemoryStore(), root, from: BytesSource(bundle))
-            _ = try? importBundle(MemoryStore(), root, from: BytesSource(frame))
+            _ = try? importBundleFixed(MemoryStore(), root, from: BytesSource(bundle))
+            _ = try? importBundleFixed(MemoryStore(), root, from: BytesSource(frame))
             _ = try? readFrame(BytesSource(frame), limit: 1 << 20)
             _ = try? serve(source, from: BytesSource(frame), to: BytesSink())
             _ = try? serve(source, from: BytesSource(u32be(UInt32(frame.count)) + frame), to: BytesSink())
@@ -818,7 +820,7 @@ final class ForgeryTests: XCTestCase {
         XCTAssertGreaterThan(forged.count, 5_000)
         // Whatever got through was a true part of the tree.
         try assertOnlyFrom(dest, source)
-        _ = try verify(source, root)
+        _ = try verifyFixed(source, root)
     }
 
     func testCrossAlgorithmForgeriesAreRefused() throws {
@@ -828,23 +830,27 @@ final class ForgeryTests: XCTestCase {
         let rec512 = try kept(storeB, .record, root512.hash)
 
         // A SHA-256 record hashed with SHA3-512 produces a syntactically valid
-        // bafkriq... root, yet the record's own algorithm byte disagrees with the
-        // root's CID multihash code. Every entry point must refuse it.
+        // nsci1qy2... root, yet the record's own algorithm byte disagrees with
+        // the root's algorithm byte. Every entry point must refuse it.
         let mismatched512 = Root.of(alg: .sha3_512, record: rec256)
         let mismatched256 = Root.of(alg: .sha256, record: rec512)
         for (fakeRoot, fakeRecord) in [(mismatched512, rec256), (mismatched256, rec512)] {
             let dest = MemoryStore()
-            assertFails(try Intake(store: dest, root: fakeRoot).accept(fakeRecord))
+            assertFails(try intakeFixed(store: dest, root: fakeRoot).accept(fakeRecord), "invalidData")
             XCTAssertEqual(try contents(dest), [])
 
             let peer = ScriptedPeer { _ in [fakeRecord] }
-            assertFails(try fetch(dest, fakeRoot, from: peer))
-            assertFails(try Remote(peer: peer, root: fakeRoot))
+            assertFails(try fetchFixed(dest, fakeRoot, from: peer), "invalidData")
+            assertFails(try openRemoteFixed(peer: peer, root: fakeRoot), "invalidData")
             XCTAssertEqual(try contents(dest), [])
 
+            // F-07: stored cross-algorithm record matches the root hash, so it
+            // is invalidData (not corrupt) across every stored-record reader.
             let poisoned = MemoryStore()
             try poisoned.put(.record, fakeRoot.hash, fakeRecord)
-            assertFails(try verify(poisoned, fakeRoot))
+            assertFails(try recordOf(poisoned, fakeRoot), "invalidData")
+            assertFails(try verifyFixed(poisoned, fakeRoot), "invalidData")
+            assertFails(try intakeFixed(store: poisoned, root: fakeRoot), "invalidData")
         }
 
         // A branch of one algorithm offered against a target of the other is refused.
@@ -889,7 +895,7 @@ final class ForgeryTests: XCTestCase {
         var legacy = bundle.bytes
         XCTAssertEqual(Array(legacy.prefix(8)), Array("SCIONIC\u{02}".utf8))
         legacy[7] = 0x01
-        assertFails(try importBundle(MemoryStore(), root256, from: BytesSource(legacy)), "invalidData")
+        assertFails(try importBundleFixed(MemoryStore(), root256, from: BytesSource(legacy)), "invalidData")
 
         // Every byte of a SHA3-512 branch is covered by the hash it is held against.
         let encodedFile512 = branch512.encode()

@@ -1,12 +1,16 @@
 /// The hash algorithm used throughout a Scionic Merkle tree.
 ///
-/// Raw values are the permanent IPFS multihash codes, so every root CID
-/// self-describes the hash algorithm used for the entire tree — chunks,
-/// classic list Merkle trees, file and folder owner hashes, and the record root.
-public enum HashAlg: UInt8, Hashable, Comparable, Sendable, CaseIterable, CustomStringConvertible, CustomDebugStringConvertible {
-    /// SHA-256 (multihash `0x12`, 32-byte digest). Default.
+/// Every root carries its algorithm byte (`0x12` for SHA-256, `0x14` for
+/// SHA3-512), so every tree self-describes the hash algorithm used across all
+/// chunks, classic list Merkle trees, file/folder owner hashes, and the record
+/// root.
+///
+/// `.sha256` is the standard default. `.sha3_512` is the NIST Category 5
+/// post-quantum backup.
+public enum HashAlg: UInt8, Hashable, Comparable, Sendable, CaseIterable, Codable, CustomStringConvertible, CustomDebugStringConvertible {
+    /// SHA-256 (code `0x12`, 32-byte digest). Standard default.
     case sha256 = 0x12
-    /// SHA3-512 (multihash `0x14`, 64-byte digest, NIST Category 5).
+    /// SHA3-512 (code `0x14`, 64-byte digest, NIST Category 5 post-quantum backup).
     case sha3_512 = 0x14
 
     /// The default hash algorithm (`sha2-256`).
@@ -15,10 +19,10 @@ public enum HashAlg: UInt8, Hashable, Comparable, Sendable, CaseIterable, Custom
     /// The largest digest length of any supported hash algorithm (SHA3-512: 64 bytes).
     public static let maxDigestBytes = 64
 
-    /// Permanent multihash code (`0x12` for SHA-256, `0x14` for SHA3-512).
+    /// Permanent algorithm code (`0x12` for SHA-256, `0x14` for SHA3-512).
     public var code: UInt8 { rawValue }
 
-    /// Canonical multihash name (`"sha2-256"` or `"sha3-512"`).
+    /// Canonical algorithm name (`"sha2-256"` or `"sha3-512"`).
     public var name: String {
         switch self {
         case .sha256: return "sha2-256"
@@ -51,15 +55,12 @@ public enum HashAlg: UInt8, Hashable, Comparable, Sendable, CaseIterable, Custom
     /// The most bytes a record using this hash algorithm may take.
     public var maxRecordBytes: Int { recordFixedBytes + Scionic.maxExtraBytes }
 
-    /// Four-byte CIDv1 raw + multihash header (`[0x01, 0x55, code, digestLen]`).
-    public var cidPrefix: [UInt8] { [0x01, 0x55, code, UInt8(digestLen)] }
-
-    /// Reads a supported multihash code.
+    /// Reads a supported algorithm code.
     public init?(code: UInt8) {
         self.init(rawValue: code)
     }
 
-    /// Reads a canonical multihash name (`"sha2-256"` or `"sha3-512"`).
+    /// Reads a canonical algorithm name (`"sha2-256"` or `"sha3-512"`).
     public init?(name: String) {
         switch name {
         case "sha2-256": self = .sha256
@@ -72,6 +73,23 @@ public enum HashAlg: UInt8, Hashable, Comparable, Sendable, CaseIterable, Custom
         a.rawValue < b.rawValue
     }
 
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let name = try container.decode(String.self)
+        guard let alg = HashAlg(name: name) else {
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "unsupported hash algorithm: \(quoted(name))"
+            )
+        }
+        self = alg
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(name)
+    }
+
     public var description: String { name }
     public var debugDescription: String { "HashAlg(\(name))" }
 }
@@ -81,13 +99,10 @@ public enum HashAlg: UInt8, Hashable, Comparable, Sendable, CaseIterable, Custom
 ///
 /// Unused trailing words past `alg.digestLen` are always zero, so equality,
 /// hashing, and ordering are canonical and allocation-free.
-public struct Hash: Hashable, Comparable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
-    /// The hash algorithm that produced this digest.
-    public let alg: HashAlg
-
+public struct Hash: Hashable, Comparable, Sendable, Codable, CustomStringConvertible, CustomDebugStringConvertible {
     // The digest bytes as up to eight big-endian UInt64 words, so comparing
     // the words in order compares the bytes. For `.sha256`, `w4..w7` are
-    // always zero.
+    // always zero. Stored before `alg` to avoid 7 bytes of internal padding.
     @usableFromInline let w0: UInt64
     @usableFromInline let w1: UInt64
     @usableFromInline let w2: UInt64
@@ -96,6 +111,9 @@ public struct Hash: Hashable, Comparable, Sendable, CustomStringConvertible, Cus
     @usableFromInline let w5: UInt64
     @usableFromInline let w6: UInt64
     @usableFromInline let w7: UInt64
+
+    /// The hash algorithm that produced this digest.
+    public let alg: HashAlg
 
     @usableFromInline init(
         alg: HashAlg,
@@ -235,36 +253,34 @@ public struct Hash: Hashable, Comparable, Sendable, CustomStringConvertible, Cus
         self = bytes.withUnsafeBytes { Hash(alg: alg, rawBytes: $0) }
     }
 
-    /// Encodes this hash as a canonical CIDv1 raw string (`bafkrei...` for
-    /// SHA-256, `bafkriq...` for SHA3-512).
-    public var cid: String {
-        var bytes = alg.cidPrefix
-        bytes.reserveCapacity(4 + alg.digestLen)
-        bytes.append(self)
-        return "b" + base32Lower(bytes)
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let text = try container.decode(String.self)
+        let alg: HashAlg
+        switch text.utf8.count {
+        case HashAlg.sha256.digestLen * 2:
+            alg = .sha256
+        case HashAlg.sha3_512.digestLen * 2:
+            alg = .sha3_512
+        default:
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "hash hex must be 64 or 128 lowercase hex characters"
+            )
+        }
+        do {
+            self = try Hash(alg, hex: text)
+        } catch {
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "\(error)"
+            )
+        }
     }
 
-    /// Parses a canonical CIDv1 raw string into its self-describing `Hash`.
-    /// Only canonical lowercase unpadded base32 with a supported multihash code
-    /// (`0x12` SHA-256 or `0x14` SHA3-512) and exact digest length is accepted.
-    public init(cid text: String) throws {
-        let wrong = ScionicError.invalidRoot(text)
-        guard text.utf8.first == UInt8(ascii: "b") else {
-            throw wrong
-        }
-        guard let bytes = try? base32LowerDecode(text.utf8.dropFirst()),
-              bytes.count >= 4,
-              bytes[0] == 0x01, bytes[1] == 0x55,
-              let alg = HashAlg(code: bytes[2]),
-              Int(bytes[3]) == alg.digestLen,
-              bytes.count == 4 + alg.digestLen else {
-            throw wrong
-        }
-        let hash = try Hash(alg, bytes: bytes[4...])
-        guard hash.cid == text else {
-            throw wrong
-        }
-        self = hash
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(hex)
     }
 
     public static func < (a: Hash, b: Hash) -> Bool {
@@ -285,9 +301,11 @@ public struct Hash: Hashable, Comparable, Sendable, CustomStringConvertible, Cus
 
 /// The root of a tree: the hash of its record. It is what a tree is known by.
 ///
-/// Written out, a root is a CIDv1 raw identifier: `bafkrei...` (59 characters)
-/// for a SHA-256 tree, or `bafkriq...` (110 characters) for a SHA3-512 tree.
-public struct Root: Hashable, Comparable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
+/// Written out, a root is a canonical lowercase Nostr-native Bech32 identifier
+/// with HRP `"nsci"` encoding `[0x01, alg, digest...]`: `nsci1qyf...` (66
+/// characters) for a SHA-256 tree, or `nsci1qy2...` (117 characters) for a
+/// SHA3-512 tree.
+public struct Root: Hashable, Comparable, Sendable, Codable, CustomStringConvertible, CustomDebugStringConvertible {
     public let hash: Hash
 
     /// The hash algorithm used by this tree.
@@ -302,13 +320,69 @@ public struct Root: Hashable, Comparable, Sendable, CustomStringConvertible, Cus
         Root(hash: Hash.of(alg, record))
     }
 
-    /// The root as text (canonical CIDv1 raw).
-    public var text: String { hash.cid }
+    /// The root as canonical binary bytes (`[0x01, alg, digest...]`: 34 bytes
+    /// for SHA-256, 66 bytes for SHA3-512).
+    public var bytes: [UInt8] {
+        var out: [UInt8] = []
+        out.reserveCapacity(2 + hash.digestLen)
+        out.append(Scionic.rootVersion)
+        out.append(alg.code)
+        out.append(hash)
+        return out
+    }
 
-    /// Reads a root from its CID text. Only the one canonical spelling for a
-    /// supported hash algorithm (`sha2-256` or `sha3-512`) is accepted.
+    /// Reads a root from canonical binary bytes (`[0x01, alg, digest...]`: 34
+    /// bytes for SHA-256, 66 bytes for SHA3-512).
+    public init(bytes: [UInt8]) throws {
+        let wrong = invalid("not a supported binary Scionic root identifier")
+        guard bytes.count >= 2,
+              bytes[0] == Scionic.rootVersion,
+              let alg = HashAlg(code: bytes[1]),
+              bytes.count == 2 + alg.digestLen else {
+            throw wrong
+        }
+        self.hash = try Hash(alg, bytes: bytes[2...])
+    }
+
+    /// The root as canonical Nostr-native Bech32 text (`nsci1qyf...` for
+    /// SHA-256, `nsci1qy2...` for SHA3-512).
+    public var text: String {
+        bech32Encode(Scionic.rootHRP, bytes)
+    }
+
+    /// Reads a root from its Bech32 text. Only canonical lowercase `nsci1...`
+    /// strings for a supported hash algorithm (`sha2-256` or `sha3-512`) are
+    /// accepted.
     public init(text: String) throws {
-        self.hash = try Hash(cid: text)
+        let wrong = ScionicError.invalidRoot(String(text.prefix(120)))
+        let count = text.utf8.count
+        guard count == 66 || count == 117 else {
+            throw wrong
+        }
+        guard let decoded = try? bech32DecodeLower(Scionic.rootHRP, text),
+              let root = try? Root(bytes: decoded),
+              root.text == text else {
+            throw wrong
+        }
+        self = root
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let text = try container.decode(String.self)
+        do {
+            self = try Root(text: text)
+        } catch {
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "\(error)"
+            )
+        }
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(text)
     }
 
     public static func < (a: Root, b: Root) -> Bool {
@@ -321,55 +395,125 @@ public struct Root: Hashable, Comparable, Sendable, CustomStringConvertible, Cus
 
 // MARK: - Text
 
-private let base32Alphabet: [UInt8] = Array("abcdefghijklmnopqrstuvwxyz234567".utf8)
+private let bech32Alphabet: [UInt8] = Array("qpzry9x8gf2tvdw0s3jn54khce6mua7l".utf8)
+private let bech32Gen: [UInt32] = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3]
+private let bech32Const: UInt32 = 1
+private let bech32Rev: [Int8] = [
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    15, -1, 10, 17, 21, 20, 26, 30,  7,  5, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, 29, -1, 24, 13, 25,  9,  8, 23, -1, 18, 22, 31, 27, 19, -1,
+     1,  0,  3, 16, 11, 28, 12, 14,  6,  4,  2, -1, -1, -1, -1, -1,
+]
 private let hexAlphabet: [UInt8] = Array("0123456789abcdef".utf8)
 
-/// Lowercase base32 with no padding.
-func base32Lower(_ input: [UInt8]) -> String {
+@inline(__always)
+private func bech32PolymodStep(_ chk: UInt32, _ value: UInt8) -> UInt32 {
+    let top = chk >> 25
+    var next = ((chk & 0x01ff_ffff) << 5) ^ UInt32(value)
+    for i in 0..<5 {
+        if (top >> i) & 1 != 0 {
+            next ^= bech32Gen[i]
+        }
+    }
+    return next
+}
+
+private func bech32HrpExpandPolymod(_ hrp: [UInt8]) -> UInt32 {
+    var chk: UInt32 = 1
+    for byte in hrp {
+        chk = bech32PolymodStep(chk, byte >> 5)
+    }
+    chk = bech32PolymodStep(chk, 0)
+    for byte in hrp {
+        chk = bech32PolymodStep(chk, byte & 0x1f)
+    }
+    return chk
+}
+
+/// Canonical lowercase Bech32 (BIP-173 / Nostr NIP-19, `const = 1`, no 90-char
+/// cap) over 8-bit `data` converted MSB-first to 5-bit groups with zero right
+/// padding.
+func bech32Encode(_ hrp: String, _ data: [UInt8]) -> String {
+    let hrpBytes = Array(hrp.utf8)
+    let dataChars = (data.count * 8 + 4) / 5
     var output: [UInt8] = []
-    output.reserveCapacity((input.count * 8 + 4) / 5)
+    output.reserveCapacity(hrpBytes.count + 1 + dataChars + 6)
+    output.append(contentsOf: hrpBytes)
+    output.append(UInt8(ascii: "1"))
+    var chk = bech32HrpExpandPolymod(hrpBytes)
     var accumulator: UInt32 = 0
     var bits: UInt32 = 0
-    for byte in input {
+    for byte in data {
         accumulator = (accumulator << 8) | UInt32(byte)
         bits += 8
         while bits >= 5 {
             bits -= 5
-            output.append(base32Alphabet[Int((accumulator >> bits) & 0x1f)])
+            let value = UInt8((accumulator >> bits) & 0x1f)
+            chk = bech32PolymodStep(chk, value)
+            output.append(bech32Alphabet[Int(value)])
         }
     }
     if bits != 0 {
-        output.append(base32Alphabet[Int((accumulator << (5 - bits)) & 0x1f)])
+        let value = UInt8((accumulator << (5 - bits)) & 0x1f)
+        chk = bech32PolymodStep(chk, value)
+        output.append(bech32Alphabet[Int(value)])
+    }
+    for _ in 0..<6 {
+        chk = bech32PolymodStep(chk, 0)
+    }
+    let polymod = chk ^ bech32Const
+    for i in 0..<6 {
+        let value = Int((polymod >> (5 * (5 - i))) & 0x1f)
+        output.append(bech32Alphabet[value])
     }
     return String(decoding: output, as: UTF8.self)
 }
 
-/// Reads lowercase base32 with no padding. A letter outside the alphabet is an
-/// error, and so are bits left over that are not zero.
-func base32LowerDecode<Letters: Sequence>(_ input: Letters) throws -> [UInt8] where Letters.Element == UInt8 {
+/// Reads canonical lowercase Bech32 (BIP-173 / Nostr NIP-19, `const = 1`) for
+/// `expectedHRP`. Uppercase or mixed-case input, wrong HRP, invalid checksum,
+/// non-alphabet characters, or non-zero leftover 5-to-8 padding bits are
+/// refused.
+func bech32DecodeLower(_ expectedHRP: String, _ input: String) throws -> [UInt8] {
+    let hrpBytes = Array(expectedHRP.utf8)
+    let inputBytes = Array(input.utf8)
+    guard inputBytes.count >= hrpBytes.count + 7,
+          inputBytes.starts(with: hrpBytes),
+          inputBytes[hrpBytes.count] == UInt8(ascii: "1") else {
+        throw ScionicError.invalidBech32
+    }
+    let rest = inputBytes[(hrpBytes.count + 1)...]
+    let dataLen = rest.count - 6
+    var chk = bech32HrpExpandPolymod(hrpBytes)
     var output: [UInt8] = []
+    output.reserveCapacity(dataLen * 5 / 8)
     var accumulator: UInt32 = 0
     var bits: UInt32 = 0
-    for byte in input {
-        let value: UInt8
-        switch byte {
-        case UInt8(ascii: "a")...UInt8(ascii: "z"):
-            value = byte - UInt8(ascii: "a")
-        case UInt8(ascii: "2")...UInt8(ascii: "7"):
-            value = byte - UInt8(ascii: "2") + 26
-        default:
-            throw ScionicError.invalidBase32
+    for (idx, byte) in rest.enumerated() {
+        guard byte < 128 else {
+            throw ScionicError.invalidBech32
         }
-        accumulator = (accumulator << 5) | UInt32(value)
-        bits += 5
-        if bits >= 8 {
-            bits -= 8
-            output.append(UInt8(truncatingIfNeeded: accumulator >> bits))
-            accumulator &= bits == 0 ? 0 : (UInt32(1) << bits) - 1
+        let rev = bech32Rev[Int(byte)]
+        guard rev >= 0 else {
+            throw ScionicError.invalidBech32
+        }
+        let value = UInt8(rev)
+        chk = bech32PolymodStep(chk, value)
+        if idx < dataLen {
+            accumulator = (accumulator << 5) | UInt32(value)
+            bits += 5
+            if bits >= 8 {
+                bits -= 8
+                output.append(UInt8(truncatingIfNeeded: accumulator >> bits))
+                accumulator &= bits == 0 ? 0 : (UInt32(1) << bits) - 1
+            }
         }
     }
-    if bits != 0 && accumulator != 0 {
-        throw ScionicError.invalidBase32
+    guard chk == bech32Const, bits < 5, !(bits != 0 && accumulator != 0) else {
+        throw ScionicError.invalidBech32
     }
     return output
 }

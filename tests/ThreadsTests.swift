@@ -114,12 +114,72 @@ private func longTree(_ seed: String) throws -> (store: MemoryStore, root: Root,
     return (store, root, try framesOf(bundle.bytes[Scionic.bundleMagic.count...]))
 }
 
-/// A bundle that holds these frames.
-private func bundleOf(_ frames: [[UInt8]]) -> [UInt8] {
+/// The `SCIONIC\x02` header and framed prefix for `frames`, without an index or
+/// trailer (matching what an `exportBundle` that aborts partway through writes).
+private func bundlePrefix(_ frames: [[UInt8]]) -> [UInt8] {
     var bundle = Scionic.bundleMagic
     for frame in frames {
         bundle += u32be(UInt32(frame.count)) + frame
     }
+    return bundle
+}
+
+/// A valid indexed `SCIONIC\x02` bundle built from `frames`. Duplicate frames
+/// appear once in the sorted index (pointing to their first occurrence), and
+/// forged/unparseable frames still get a well-formed index entry so `importBundle`
+/// reaches frame verification cleanly.
+private func bundleOf(_ frames: [[UInt8]]) -> [UInt8] {
+    var bundle = Scionic.bundleMagic
+    let alg: HashAlg = frames.first.flatMap { try? Record(decoding: $0).alg } ?? .sha256
+    struct Key: Hashable, Comparable {
+        let tag: UInt8
+        let hash: Hash
+        static func < (a: Key, b: Key) -> Bool {
+            if a.tag != b.tag { return a.tag < b.tag }
+            return a.hash < b.hash
+        }
+    }
+    var seen: [Key: (offset: UInt64, len: UInt32)] = [:]
+    for frame in frames {
+        let offset = UInt64(bundle.count)
+        let len = UInt32(frame.count)
+        bundle += u32be(len) + frame
+        let tag = frame.first ?? 0
+        let hash: Hash
+        switch tag {
+        case FrameTag.record:
+            hash = Hash.of(alg, frame)
+        case FrameTag.fileList:
+            hash = (try? FileList(decoding: Array(frame.dropFirst()), alg: alg).hash) ?? Hash.of(alg, frame.dropFirst())
+        case FrameTag.folderList:
+            hash = (try? FolderList(decoding: Array(frame.dropFirst()), alg: alg).hash) ?? Hash.of(alg, frame.dropFirst())
+        case FrameTag.chunk:
+            hash = Hash.of(alg, frame.dropFirst())
+        default:
+            hash = Hash.of(alg, frame)
+        }
+        let key = Key(tag: tag, hash: hash)
+        if seen[key] == nil {
+            seen[key] = (offset, len)
+        }
+    }
+    let framesEnd = UInt64(bundle.count)
+    let entryCount = UInt64(seen.count)
+    bundle += u32be(0)
+    bundle += u64be(entryCount)
+    let indexOffset = framesEnd + 12
+    for key in seen.keys.sorted() {
+        let (offset, len) = seen[key]!
+        bundle.append(key.tag)
+        bundle += key.hash.bytes
+        bundle += u64be(offset)
+        bundle += u32be(len)
+    }
+    bundle.append(alg.code)
+    bundle += [0, 0, 0]
+    bundle += u64be(entryCount)
+    bundle += u64be(indexOffset)
+    bundle += Scionic.bundleIndexMagic
     return bundle
 }
 
@@ -426,7 +486,7 @@ final class ThreadsTests: XCTestCase {
             var options = smallOptions()
             options.workers = workers
             let root = try build(store, path: folder, options: options)
-            _ = try verify(store, root, options: VerifyOptions(workers: workers))
+            _ = try verifyFixed(store, root, workers: workers)
             roots.append(root)
             stores.append(try contents(store))
         }
@@ -499,7 +559,7 @@ final class ThreadsTests: XCTestCase {
         let root = try builder.finish(top: builder.file(bytes: data))
         for workers in [1, 2, 8] {
             let what = "a check with \(workers) workers"
-            assertFell(endsWithin(what) { try verify(FallingOnGet(store), root, options: VerifyOptions(workers: workers)) }, what)
+            assertFell(endsWithin(what) { try verifyFixed(FallingOnGet(store), root, workers: workers) }, what)
         }
     }
 
@@ -557,10 +617,10 @@ final class ThreadsTests: XCTestCase {
                 try store.inner.put(.chunk, Hash.sha256(chunk), chunk)
             }
         }
-        let intake = try Intake(store: store, root: root)
+        let intake = try intakeFixed(store: store, root: root)
         XCTAssertEqual(intake.outstanding, lacking + 1)
         // What it wants is what it lacks: once that is fetched, the tree is whole.
-        try fetch(store, root, from: TestPeer(source))
+        try fetchFixed(store, root, from: TestPeer(source))
         XCTAssertEqual(try contents(store.inner), try contents(source))
     }
 
@@ -570,7 +630,7 @@ final class ThreadsTests: XCTestCase {
             Hash.sha256(chunks[900]): "the second chunk it cannot tell of",
             Hash.sha256(chunks[100]): "the first chunk it cannot tell of",
         ])
-        if case let .invariant(detail)? = assertFails(try Intake(store: store, root: root), "invariant") {
+        if case let .invariant(detail)? = assertFails(try intakeFixed(store: store, root: root), "invariant") {
             XCTAssertEqual(detail, "the first chunk it cannot tell of")
         }
     }
@@ -580,7 +640,7 @@ final class ThreadsTests: XCTestCase {
         let store = Watched()
         let builder = Builder(store: store, chunking: smallChunks(), threads: 1)
         let root = try builder.finish(top: builder.file(bytes: longBytes(19, 16 * 1000)))
-        _ = try verify(store, root, options: VerifyOptions(workers: 1))
+        _ = try verifyFixed(store, root, workers: 1)
         XCTAssertEqual(store.threads, [ObjectIdentifier(Thread.current)])
     }
 
@@ -685,7 +745,7 @@ final class ThreadsTests: XCTestCase {
         // order: what comes out is the bundle up to the bad chunk.
         for bad in [places[0], places[2], places[places.count - 1]] {
             let hash = Hash.sha256(frames[bad].dropFirst())
-            let before = bundleOf(Array(frames[..<bad]))
+            let before = bundlePrefix(Array(frames[..<bad]))
 
             let damaged = try damagedCopy(source, hash)
             var out = MemorySink()
@@ -769,10 +829,10 @@ final class ThreadsTests: XCTestCase {
         let (source, root, frames) = try manyChunksTree()
         XCTAssertGreaterThan(chunkPlaces(frames).count, 4 * 1024, "several batches")
         let imported = MemoryStore()
-        try importBundle(imported, root, from: BytesSource(bundleOf(frames)))
+        try importBundleFixed(imported, root, from: BytesSource(bundleOf(frames)))
         XCTAssertEqual(try contents(imported), try contents(source))
         let fetched = MemoryStore()
-        try fetch(fetched, root, from: TestPeer(source))
+        try fetchFixed(fetched, root, from: TestPeer(source))
         XCTAssertEqual(try contents(fetched), try contents(source))
     }
 
@@ -786,9 +846,9 @@ final class ThreadsTests: XCTestCase {
             var forged = frames
             damage(&forged[places[bad]])
             let imported = MemoryStore()
-            assertFails(try importBundle(imported, root, from: BytesSource(bundleOf(forged))), "notWanted", "chunk \(bad)")
+            assertFails(try importBundleFixed(imported, root, from: BytesSource(bundleOf(forged))), "notWanted", "chunk \(bad)")
             let fetched = MemoryStore()
-            assertFails(try fetch(fetched, root, from: badPeer(source, bad: hash)), "notWanted", "chunk \(bad)")
+            assertFails(try fetchFixed(fetched, root, from: badPeer(source, bad: hash)), "notWanted", "chunk \(bad)")
             for store in [imported, fetched] {
                 // What was kept is the tree's, and so are the chunks before the
                 // bad one.
@@ -813,24 +873,24 @@ final class ThreadsTests: XCTestCase {
         let bad = Hash.sha256(frames[places[100]].dropFirst())
         var forged = frames
         damage(&forged[places[100]])
-        let failsAt = bundleOf(Array(frames[..<places[1_500]])).count
+        let failsAt = bundlePrefix(Array(frames[..<places[1_500]])).count
         for (sent, damaged) in [(forged, true), (frames, false)] {
             let stream = Stutter(bundleOf(sent), step: 1_000, failsAt: failsAt)
-            assertFails(try importBundle(MemoryStore(), root, from: stream), damaged ? "notWanted" : "stream", "damaged \(damaged)")
+            assertFails(try importBundleFixed(MemoryStore(), root, from: stream), damaged ? "notWanted" : "stream", "damaged \(damaged)")
         }
         // A peer that sends a frame longer than was asked for in the answer for
         // chunks 1,472 to 1,535.
         for (damaged, hash) in [(true, bad as Hash?), (false, nil)] {
             let peer = badPeer(source, bad: hash, overlongAt: 1_472)
-            assertFails(try fetch(MemoryStore(), root, from: peer), damaged ? "notWanted" : "limitExceeded", "damaged \(damaged)")
+            assertFails(try fetchFixed(MemoryStore(), root, from: peer), damaged ? "notWanted" : "limitExceeded", "damaged \(damaged)")
         }
     }
 
     func testAStoreThatFallsOverWhileMoreChunksComeDoesNotLeaveAFetchWaiting() throws {
         let (source, root, frames) = try manyChunksTree()
         let bundle = bundleOf(frames)
-        assertFell(endsWithin("an import") { try importBundle(FallingOnPut(), root, from: BytesSource(bundle)) }, "an import")
-        assertFell(endsWithin("a fetch") { try fetch(FallingOnPut(), root, from: TestPeer(source)) }, "a fetch")
+        assertFell(endsWithin("an import") { try importBundleFixed(FallingOnPut(), root, from: BytesSource(bundle)) }, "an import")
+        assertFell(endsWithin("a fetch") { try fetchFixed(FallingOnPut(), root, from: TestPeer(source)) }, "a fetch")
     }
 
     func testAResponderThatReadsChunksAheadAnswersAsOneThatDoesNot() throws {
@@ -993,7 +1053,7 @@ final class ThreadsTests: XCTestCase {
         let places = chunkPlaces(frames)
         let file = try recordOf(source, root).top
         let bad = Hash.sha256(frames[places[2]].dropFirst())
-        let before = bundleOf(Array(frames[..<places[2]]))
+        let before = bundlePrefix(Array(frames[..<places[2]]))
 
         // A sound store is read through its own way, and gives what the store in
         // memory gives.
@@ -1036,5 +1096,37 @@ final class ThreadsTests: XCTestCase {
             XCTAssertTrue(read.bytes.isEmpty)
             assertFails(try fetch(MemoryStore(), root, from: Responder(store)), "peer")
         }
+    }
+
+    func testHelperQueuesRunConcurrentlyWithoutDeadlocking() throws {
+        // F-20: helpers execute on dedicated per-helper serial queues rather
+        // than a single shared queue or an unbounded global queue burst, so
+        // several helpers working in parallel complete concurrently without
+        // blocking on each other.
+        let helpers = Helpers(free: 4)
+        let queues = helpers.takeQueues(4)
+        XCTAssertEqual(queues.count, 4)
+        defer { helpers.giveQueues(queues) }
+
+        let group = DispatchGroup()
+        let arrived = Shared(0)
+        let release = DispatchSemaphore(value: 0)
+        for queue in queues {
+            group.enter()
+            queue.async {
+                let count = arrived.with { value -> Int in
+                    value += 1
+                    return value
+                }
+                if count == 4 {
+                    for _ in 0..<4 {
+                        release.signal()
+                    }
+                }
+                release.wait()
+                group.leave()
+            }
+        }
+        XCTAssertEqual(group.wait(timeout: .now() + 5), .success, "per-helper queues deadlocked instead of running concurrently")
     }
 }

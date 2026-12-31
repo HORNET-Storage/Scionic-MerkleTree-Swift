@@ -161,10 +161,10 @@ final class ReaderTests: XCTestCase {
             assertFails(try readFrame(liar(), limit: 16), "invariant", "a frame, \(what)")
             assertFails(try Builder(store: MemoryStore(), chunking: smallChunks()).file(from: liar()), "invariant", "a file, \(what)")
             assertFails(try Builder(store: MemoryStore(), chunking: .fastCDCv1).file(from: liar()), "invariant", "a file, \(what)")
-            assertFails(try importBundle(MemoryStore(), root, from: liar()), "invariant", "a bundle, \(what)")
+            assertFails(try importBundleFixed(MemoryStore(), root, from: liar()), "invariant", "a bundle, \(what)")
             assertFails(try serve(store, from: liar(), to: BytesSink()), "invariant", "serving, \(what)")
             let peer = StreamPeer(input: liar(), output: BytesSink())
-            assertFails(try Remote(peer: peer, root: root), "invariant", "a peer, \(what)")
+            assertFails(try openRemoteFixed(peer: peer, root: root), "invariant", "a peer, \(what)")
         }
     }
 
@@ -224,7 +224,7 @@ final class ReaderTests: XCTestCase {
         let written = bundle.bytes
         for (what, open) in manners(written) {
             let dest = MemoryStore()
-            XCTAssertNoThrow(try importBundle(dest, root, from: open()), what)
+            XCTAssertNoThrow(try importBundleFixed(dest, root, from: open()), what)
             XCTAssertEqual(try contents(dest), try contents(source), what)
         }
         // The stream fails after the bytes up to each of many places, the last
@@ -234,7 +234,7 @@ final class ReaderTests: XCTestCase {
             let dest = MemoryStore()
             let what = "after \(cut) of \(written.count) bytes"
             let source2 = ScriptedSource([Step(give: Array(written[..<cut]), fail: Lost())])
-            assertLost(assertFails(try importBundle(dest, root, from: source2), "stream", what), what)
+            assertLost(assertFails(try importBundleFixed(dest, root, from: source2), "stream", what), what)
             try assertOnlyFrom(dest, source)
             cut += max(1, (written.count - cut) / 40)
         }

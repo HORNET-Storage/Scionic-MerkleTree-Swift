@@ -85,12 +85,21 @@ func fileBranchLimit(_ alg: HashAlg, _ items: UInt64) -> Int {
     timesPlus(items, alg.listItemBytes, branchFixedBytes + Scionic.maxCarriedNodes * (alg.digestLen + 8))
 }
 
+/// The most chunks `fetchFile` asks for in one request.
+private let fileChunksPerRequest: UInt32 = 64
+
 /// The most chunks that `length` bytes of a file can lie in. All of them but the
 /// first and the last lie in the stretch whole, and no chunk but a file's last is
 /// shorter than the tree's way of chunking allows.
 func mostChunksIn(_ chunking: Chunking, _ length: UInt64) -> UInt64 {
-    let shortest = chunking.fixedSize.map(UInt64.init) ?? UInt64(FastCDC.minSize + 1)
-    return length / shortest + 2
+    let shortest: UInt64
+    switch chunking.mode {
+    case .fastCDCv1: shortest = UInt64(FastCDC.minSize + 1)
+    case .fastCDC256kV1: shortest = UInt64(FastCDC.minSize256k + 1)
+    case let .fixed(size): shortest = UInt64(size)
+    }
+    let (sum, overflow) = (length / shortest).addingReportingOverflow(2)
+    return min(overflow ? UInt64.max : sum, Scionic.maxListItems)
 }
 
 // MARK: - Peers
@@ -141,10 +150,10 @@ extension Peer {
 
 /// The lists that were used last. Reading a list from the store and hashing it
 /// takes a pass over the whole of it, so a list that was asked about is kept
-/// for the next request. Lists are weighed by their items, and the ones used
-/// longest ago go first.
+/// for the next request. Lists are weighed by their estimated decoded byte
+/// size, and the ones used longest ago go first.
 private struct Recent<Value> {
-    private var kept: [(hash: Hash, value: Value, items: UInt64)] = []
+    private var kept: [(hash: Hash, value: Value, bytes: UInt64)] = []
 
     mutating func get(_ hash: Hash) -> Value? {
         guard let at = kept.firstIndex(where: { $0.hash == hash }) else {
@@ -155,14 +164,15 @@ private struct Recent<Value> {
         return found.value
     }
 
-    /// Keeps `value`, and lets go of older ones while there are more than
-    /// `most` items or too many lists. The newest one always stays.
-    mutating func keep(_ hash: Hash, _ value: Value, items: UInt64, most: UInt64) {
+    /// Keeps `value`, and lets go of older ones while the estimated decoded
+    /// size exceeds `most` bytes or too many lists are kept. The newest one
+    /// always stays.
+    mutating func keep(_ hash: Hash, _ value: Value, bytes: UInt64, most: UInt64) {
         kept.removeAll { $0.hash == hash }
-        kept.append((hash, value, max(items, 1)))
-        var total = kept.reduce(UInt64(0)) { $0 + $1.items }
+        kept.append((hash, value, max(bytes, 1)))
+        var total = kept.reduce(UInt64(0)) { saturatingAddU64($0, $1.bytes) }
         while kept.count > 1 && (total > most || kept.count > recentLists) {
-            total -= kept.removeFirst().items
+            total = saturatingSubtractU64(total, kept.removeFirst().bytes)
         }
     }
 }
@@ -176,7 +186,7 @@ private struct Recent<Value> {
 /// One responder serves many threads at once.
 public final class Responder: Peer, @unchecked Sendable {
     private let store: any Store
-    /// How many items of lists are kept between requests, for each kind.
+    /// Approximate decoded bytes of lists kept between requests, for each kind.
     private let recent: UInt64
     /// Whether a peer is told which chunks of a file are held here.
     private let have: Bool
@@ -195,14 +205,12 @@ public final class Responder: Peer, @unchecked Sendable {
 
     /// A responder for what `store` holds.
     ///
-    /// `recent` is how many items of lists are kept between requests, for each
-    /// of the three kinds: files' lists, files' trees and folders' trees. A
-    /// list that is not kept is read from the store and hashed again when it
-    /// is next asked about, which takes a pass over the whole of it. An item
-    /// kept costs some tens of bytes for a file and some hundreds for a folder.
-    /// The list that was used last is kept whatever its length. Unless it is
-    /// told otherwise, a responder keeps 2^18 items of each kind, which for
-    /// files' lists stand for about half a terabyte of files.
+    /// `recent` is the approximate decoded bytes of lists kept between
+    /// requests, for each of the three kinds: files' lists, files' trees and
+    /// folders' trees. A list that is not kept is read from the store and
+    /// hashed again when it is next asked about, which takes a pass over the
+    /// whole of it. The list that was used last is kept whatever its size.
+    /// Defaults to 64 MiB.
     ///
     /// `have` is whether a peer is told which chunks of a file are held here.
     /// Telling takes a look into the store for every chunk of the file, so a
@@ -217,7 +225,7 @@ public final class Responder: Peer, @unchecked Sendable {
     /// answers, to read the chunks of the next one into. A responder that serves
     /// many peers at once may give each answer one thread, which keeps memory
     /// for one chunk.
-    public init(_ store: any Store, recent: UInt64 = 1 << 18, have: Bool = true, threads: Int = 0) {
+    public init(_ store: any Store, recent: UInt64 = 64 << 20, have: Bool = true, threads: Int = 0) {
         self.store = store
         self.recent = recent
         self.have = have
@@ -238,7 +246,7 @@ public final class Responder: Peer, @unchecked Sendable {
             throw damaged("a stored file's list", file)
         }
         let most = recent
-        lists.with { $0.keep(file, list, items: list.count, most: most) }
+        lists.with { $0.keep(file, list, bytes: list.estimatedBytes, most: most) }
         return list
     }
 
@@ -263,7 +271,7 @@ public final class Responder: Peer, @unchecked Sendable {
             open = decoded
         }
         let most = recent
-        files.with { $0.keep(file, open, items: open.list.count, most: most) }
+        files.with { $0.keep(file, open, bytes: open.estimatedBytes, most: most) }
         return open
     }
 
@@ -278,7 +286,7 @@ public final class Responder: Peer, @unchecked Sendable {
             throw damaged("a stored folder's list", folder)
         }
         let most = recent
-        folders.with { $0.keep(folder, open, items: open.list.count, most: most) }
+        folders.with { $0.keep(folder, open, bytes: open.estimatedBytes, most: most) }
         return open
     }
 
@@ -323,10 +331,24 @@ public final class Responder: Peer, @unchecked Sendable {
     }
 
     /// Answers one request. Each frame of the answer is handed to `onFrame`,
-    /// lent for that call only. A request that is malformed is an error. A
-    /// request for something the store does not hold is answered with a
-    /// refusal.
+    /// lent for that call only. An empty, overlong, or malformed known request
+    /// is an error. An unknown request tag within `Scionic.maxRequestBytes` is
+    /// answered with `Refusal.notSupported`. A request for something the store
+    /// does not hold is answered with `Refusal.notHeld`.
     public func answer(_ request: [UInt8], onFrame: (UnsafeRawBufferPointer) throws -> Void) throws {
+        guard let tag = request.first else {
+            throw invalid("a request is empty")
+        }
+        guard request.count <= Scionic.maxRequestBytes else {
+            throw ScionicError.limitExceeded(
+                what: "a request",
+                limit: UInt64(Scionic.maxRequestBytes),
+                requested: UInt64(request.count)
+            )
+        }
+        if !isKnownRequestTag(tag) {
+            return try refusedFrame(.notSupported).withUnsafeBytes(onFrame)
+        }
         let request = try Request(decoding: request)
         switch request {
         case let .chunk(chunk):
@@ -455,10 +477,14 @@ private func askOne(_ peer: any Peer, _ request: Request, limit: Int) throws -> 
         throw peerError("gave no answer")
     }
     if frame.first == FrameTag.refused {
-        if case .refused(.outOfRange) = try Frame(decoding: frame) {
+        switch try Frame(decoding: frame) {
+        case .refused(.outOfRange):
             throw peerError("says that what was asked for lies outside the list or the file")
+        case .refused(.notSupported):
+            throw peerError("does not support what was asked for")
+        default:
+            throw peerError("does not hold what was asked for")
         }
-        throw peerError("does not hold what was asked for")
     }
     return frame
 }
@@ -476,8 +502,8 @@ private func askOne(_ peer: any Peer, _ request: Request, limit: Int) throws -> 
 /// A fetch that fails can be started again: it goes on from what the store
 /// holds.
 @discardableResult
-public func fetch(_ store: any Store, _ root: Root, from peer: any Peer) throws -> Summary {
-    let intake = try Intake(store: store, root: root)
+public func fetch(_ store: any Store, _ root: Root, from peer: any Peer, options: IntakeOptions = IntakeOptions()) throws -> Summary {
+    let intake = try Intake(store: store, root: root, options: options)
     // Chunks that come one after another are held, and taken in together by
     // several threads while the next ones come.
     let taking = TakingIn(intake)
@@ -530,6 +556,183 @@ public func fetch(_ store: any Store, _ root: Root, from peer: any Peer) throws 
     return try intake.finish()
 }
 
+/// Fetches one file and all of its missing chunks from a peer into `store`,
+/// given only the file's `Target` and its `Chunking` mode.
+///
+/// This is designed for workflows where an outer protocol (such as Nostr
+/// Negentropy or a folder lookup) already knows which file targets are wanted
+/// and needs verified chunk-level transfer without walking a full tree.
+/// Chunks already held in `store` are skipped by hash, and every list and chunk
+/// is verified before it is stored.
+@discardableResult
+public func fetchFile(
+    _ store: any Store,
+    _ file: Target,
+    chunking: Chunking = .fastCDCv1,
+    from peer: any Peer,
+    options: IntakeOptions = IntakeOptions()
+) throws -> FileList {
+    try file.require(.file)
+    if !options.allowFixedChunking && !chunking.isContentDefined {
+        throw invalid("fixed chunking is for tests and is not enabled")
+    }
+
+    // 1. Obtain and verify the FileList from the store or peer.
+    let list: FileList
+    do {
+        if let held = try loadFile(store, file) {
+            try held.checkChunking(chunking)
+            list = held
+        } else {
+            list = try fetchFileList(store, file, chunking: chunking, from: peer)
+        }
+    } catch ScionicError.corrupt {
+        try store.remove(.fileList, file.hash)
+        list = try fetchFileList(store, file, chunking: chunking, from: peer)
+    }
+
+    // 2. Determine which unique chunks are missing from `store`.
+    var seen: [Hash: UInt32] = [:]
+    var missing: [(index: UInt64, item: ChunkRef)] = []
+    for (index, item) in list.items.enumerated() {
+        if let knownLen = seen[item.hash] {
+            guard knownLen == item.length else {
+                throw ScionicError.sizeMismatch(
+                    what: "a chunk that is listed with two lengths",
+                    expected: UInt64(knownLen),
+                    actual: UInt64(item.length)
+                )
+            }
+            continue
+        }
+        seen[item.hash] = item.length
+        guard let heldSize = try store.size(.chunk, item.hash) else {
+            missing.append((UInt64(index), item))
+            continue
+        }
+        if heldSize == UInt64(item.length) {
+            continue
+        }
+        guard let bytes = try store.get(.chunk, item.hash) else {
+            missing.append((UInt64(index), item))
+            continue
+        }
+        if Hash.of(item.alg, bytes) == item.hash {
+            throw ScionicError.sizeMismatch(
+                what: "a held chunk",
+                expected: UInt64(item.length),
+                actual: heldSize
+            )
+        }
+        try store.remove(.chunk, item.hash)
+        missing.append((UInt64(index), item))
+    }
+
+    // 3. Fetch missing chunks in pipelined contiguous ranges, verifying every
+    //    chunk against the verified FileList before storing it.
+    while !missing.isEmpty {
+        var runs: [(start: UInt64, items: [ChunkRef])] = []
+        var cursor = 0
+        while cursor < missing.count && runs.count < requestsPerRound {
+            let (start, firstItem) = missing[cursor]
+            var items = [firstItem]
+            cursor += 1
+            while cursor < missing.count
+                && items.count < Int(fileChunksPerRequest)
+                && missing[cursor].index == start + UInt64(items.count)
+            {
+                items.append(missing[cursor].item)
+                cursor += 1
+            }
+            runs.append((start, items))
+        }
+
+        let asks = runs.map { start, items -> Asked in
+            let req = Request.chunks(file: file.hash, start: start, count: UInt32(items.count))
+            let longest = items.map { Int($0.length) }.max() ?? 0
+            return Asked(request: req.encode(), limit: max(longest + 1, 2))
+        }
+
+        var taken = [Int](repeating: 0, count: runs.count)
+        var refused = [Bool](repeating: false, count: runs.count)
+        try peer.askAll(asks) { place, frame in
+            guard runs.indices.contains(place) else {
+                throw peerError("answered a request that was not sent")
+            }
+            if refused[place] {
+                throw peerError("sent more after it refused")
+            }
+            if frame.first == FrameTag.refused {
+                _ = try Frame(decoding: Array(frame))
+                refused[place] = true
+                return
+            }
+            guard frame.first == FrameTag.chunk else {
+                throw otherKind
+            }
+            let bytes = UnsafeRawBufferPointer(rebasing: frame[1...])
+            guard !bytes.isEmpty, bytes.count <= Scionic.maxChunkBytes else {
+                throw invalid("a chunk does not hold 1 byte to 8 MiB")
+            }
+            let items = runs[place].items
+            guard taken[place] < items.count else {
+                throw tooMuch
+            }
+            let item = items[taken[place]]
+            try checkChunk(item, bytes, "a chunk")
+            try store.put(.chunk, item.hash, bytes)
+            taken[place] += 1
+        }
+
+        if taken.contains(0) {
+            throw peerError("does not hold what the file needs")
+        }
+
+        var nextMissing: [(index: UInt64, item: ChunkRef)] = []
+        for (place, (start, items)) in runs.enumerated() {
+            let got = taken[place]
+            if got < items.count {
+                if refused[place] {
+                    throw peerError("does not hold what the file needs")
+                }
+                for offset in got..<items.count {
+                    nextMissing.append((start + UInt64(offset), items[offset]))
+                }
+            }
+        }
+        if cursor < missing.count {
+            nextMissing.append(contentsOf: missing[cursor...])
+        }
+        missing = nextMissing
+    }
+
+    return list
+}
+
+private func fetchFileList(
+    _ store: any Store,
+    _ file: Target,
+    chunking: Chunking,
+    from peer: any Peer
+) throws -> FileList {
+    let most = min(chunking.countBounds(size: file.size).most, Scionic.maxListItems)
+    let limit = max(saturatingAdd(saturatingMultiply(Int(clamping: most), file.alg.listItemBytes), 1), 2)
+    let frame = try askOne(peer, .file(file.hash), limit: limit)
+    guard case let .fileList(body) = try Frame(decoding: frame) else {
+        throw otherKind
+    }
+    let list = try FileList(decoding: Array(body), alg: file.alg)
+    guard list.hash == file.hash else {
+        throw ScionicError.hashMismatch(what: "a file's list")
+    }
+    guard list.size == file.size else {
+        throw ScionicError.sizeMismatch(what: "a file's list", expected: file.size, actual: list.size)
+    }
+    try list.checkChunking(chunking)
+    try store.put(.fileList, file.hash, body)
+    return list
+}
+
 // MARK: - Reading from a peer
 
 /// A branch of a folder's entries, as a peer showed it and as it was checked.
@@ -552,14 +755,17 @@ public final class Remote {
     public let record: Record
 
     /// Asks the peer for the record of `root`, and checks it.
-    public init(peer: any Peer, root: Root) throws {
-        let frame = try askOne(peer, .record(root), limit: Scionic.maxRecordBytes)
+    public init(peer: any Peer, root: Root, options: IntakeOptions = IntakeOptions()) throws {
+        let frame = try askOne(peer, .record(root), limit: root.alg.maxRecordBytes)
         guard Root.of(alg: root.alg, record: frame) == root else {
             throw ScionicError.hashMismatch(what: "a record")
         }
         let decoded = try Record(decoding: frame)
         guard decoded.alg == root.alg else {
             throw invalid("a record uses another hash algorithm than its root")
+        }
+        if !options.allowFixedChunking && !decoded.chunking.isContentDefined {
+            throw invalid("fixed chunking is for tests and is not enabled")
         }
         self.record = decoded
         self.peer = peer
@@ -618,7 +824,7 @@ public final class Remote {
             throw otherKind
         }
         try branch.check(folder: folder)
-        if branch.count != 0 && (branch.start != start || branch.entries.count > Int(count)) {
+        if branch.count != 0 && (branch.start != start || UInt64(branch.entries.count) > UInt64(count)) {
             throw ScionicError.notWanted(what: "a branch that was not asked for")
         }
         return Entries(total: branch.count, start: branch.start, entries: branch.entries)
@@ -712,7 +918,7 @@ public final class Remote {
         try file.require(.file)
         try file.requireAlg(root.alg)
         let chunking = record.chunking
-        let most = chunking.countBounds(size: file.size).most
+        let most = min(chunking.countBounds(size: file.size).most, Scionic.maxListItems)
         let limit = saturatingAdd(Int(clamping: (most + 7) / 8), 9)
         let frame = try askOne(peer, .have(file.hash), limit: limit)
         guard case let .have(map) = try Frame(decoding: frame) else {
@@ -725,17 +931,41 @@ public final class Remote {
 
 // MARK: - Bundles
 
-/// Writes a whole tree to `sink` as one stream: the bundle's first bytes, the
-/// record, and then every list and every chunk once, each after what names it.
-/// `importBundle` reads it back.
+/// Writes a whole tree to `sink` as one stream: the `SCIONIC\x02` header, the
+/// record, every list and chunk once (each after what names it), a zero-length
+/// end-of-frames sentinel, a sorted fixed-width lookup index, and a 28-byte
+/// `SCIONIDX` trailer.
+///
+/// `importBundle` streams and verifies the bundle sequentially without seeking;
+/// `BundleStore` seeks directly into the sorted index for O(log N) random-access
+/// reads without unpacking.
 public func exportBundle(_ store: any Store, _ root: Root, to sink: any ByteSink) throws {
+    let alg = root.alg
     let record = try recordOf(store, root)
     do {
         try sink.write(Scionic.bundleMagic)
     } catch {
         throw streamFailure(error, "write a bundle")
     }
-    try writeFrame(sink, record.encode())
+    var offset = UInt64(Scionic.bundleMagic.count)
+    var index: [(tag: UInt8, hash: Hash, offset: UInt64, frameLen: UInt32)] = []
+
+    func advanceOffset(by frameLen: UInt32) throws {
+        let (next, overflow) = offset.addingReportingOverflow(4 + UInt64(frameLen))
+        if overflow {
+            throw ScionicError.sizeOverflow(field: "bundle offset")
+        }
+        offset = next
+    }
+
+    let recordBytes = record.encode()
+    guard let recordLen = UInt32(exactly: recordBytes.count) else {
+        throw ScionicError.limitExceeded(what: "a frame", limit: UInt64(UInt32.max), requested: UInt64(recordBytes.count))
+    }
+    try writeFrame(sink, recordBytes)
+    index.append((FrameTag.record, root.hash, offset, recordLen))
+    try advanceOffset(by: recordLen)
+
     var files = Set<Hash>()
     var folders = Set<Hash>()
     var chunks = Set<Hash>()
@@ -750,30 +980,97 @@ public func exportBundle(_ store: any Store, _ root: Root, to sink: any ByteSink
                 continue
             }
             let list = try folderOf(store, target)
-            try writeFrame(sink, tag: FrameTag.folderList, body: list.encode())
+            let encoded = list.encode()
+            guard let frameLen = UInt32(exactly: UInt64(encoded.count) + 1) else {
+                throw ScionicError.limitExceeded(what: "a frame", limit: UInt64(UInt32.max), requested: UInt64(encoded.count) + 1)
+            }
+            try writeFrame(sink, tag: FrameTag.folderList, body: encoded)
+            index.append((FrameTag.folderList, target.hash, offset, frameLen))
+            try advanceOffset(by: frameLen)
             pending.append(contentsOf: list.entries.reversed().map(\.target))
         case .file:
             if !files.insert(target.hash).inserted {
                 continue
             }
             let list = try fileOf(store, target)
-            try writeFrame(sink, tag: FrameTag.fileList, body: list.encode())
+            let encoded = list.encode()
+            guard let frameLen = UInt32(exactly: UInt64(encoded.count) + 1) else {
+                throw ScionicError.limitExceeded(what: "a frame", limit: UInt64(UInt32.max), requested: UInt64(encoded.count) + 1)
+            }
+            try writeFrame(sink, tag: FrameTag.fileList, body: encoded)
+            index.append((FrameTag.fileList, target.hash, offset, frameLen))
+            try advanceOffset(by: frameLen)
             let new = list.items.filter { chunks.insert($0.hash).inserted }
-            try ahead.lend(store, new[...]) { _, bytes in
+            try ahead.lend(store, new[...]) { place, bytes in
+                guard let frameLen = UInt32(exactly: UInt64(bytes.count) + 1) else {
+                    throw ScionicError.limitExceeded(what: "a frame", limit: UInt64(UInt32.max), requested: UInt64(bytes.count) + 1)
+                }
                 try writeFrame(sink, tag: FrameTag.chunk, body: bytes)
+                index.append((FrameTag.chunk, new[place].hash, offset, frameLen))
+                try advanceOffset(by: frameLen)
             }
         }
+    }
+
+    // End-of-frames sentinel (0u32), entry_count (u64 BE), sorted index, and
+    // 28-byte trailer.
+    try writeEnd(sink)
+    let entryCount = UInt64(index.count)
+    var countBytes: [UInt8] = []
+    countBytes.reserveCapacity(8)
+    countBytes.appendU64(entryCount)
+    do {
+        try sink.write(countBytes)
+    } catch {
+        throw streamFailure(error, "write a bundle")
+    }
+    let (indexOffset, idxOverflow) = offset.addingReportingOverflow(12)
+    if idxOverflow {
+        throw ScionicError.sizeOverflow(field: "bundle offset")
+    }
+
+    index.sort { a, b in
+        if a.tag != b.tag { return a.tag < b.tag }
+        return a.hash < b.hash
+    }
+    let width = bundleEntryBytes(alg)
+    var row: [UInt8] = []
+    row.reserveCapacity(width)
+    for entry in index {
+        row.removeAll(keepingCapacity: true)
+        row.append(entry.tag)
+        row.append(entry.hash)
+        row.appendU64(entry.offset)
+        row.appendU32(entry.frameLen)
+        do {
+            try sink.write(row)
+        } catch {
+            throw streamFailure(error, "write a bundle index")
+        }
+    }
+
+    var trailer: [UInt8] = []
+    trailer.reserveCapacity(Scionic.bundleTrailerBytes)
+    trailer.append(alg.code)
+    trailer.append(contentsOf: [0, 0, 0])
+    trailer.appendU64(entryCount)
+    trailer.appendU64(indexOffset)
+    trailer.append(contentsOf: Scionic.bundleIndexMagic)
+    do {
+        try sink.write(trailer)
+    } catch {
+        throw streamFailure(error, "write a bundle")
     }
     try flush(sink, "write a bundle")
 }
 
 /// Reads a bundle that `exportBundle` wrote, and takes the tree with this root
 /// from it into a store. Every frame goes through the same checks as a frame
-/// from a peer, and the tree must be whole when the stream ends. A frame for
-/// something the store holds already is passed over. A frame that nothing in
-/// the tree names is an error.
+/// from a peer, and the index and trailer are verified in a single sequential
+/// pass without seeking. A frame for something the store holds already is
+/// passed over. A frame that nothing in the tree names is an error.
 @discardableResult
-public func importBundle(_ store: any Store, _ root: Root, from source: any ByteSource) throws -> Summary {
+public func importBundle(_ store: any Store, _ root: Root, from source: any ByteSource, options: IntakeOptions = IntakeOptions()) throws -> Summary {
     var magic = [UInt8](repeating: 0, count: Scionic.bundleMagic.count)
     let notABundle = invalid("a stream does not start as a bundle does")
     do {
@@ -784,7 +1081,7 @@ public func importBundle(_ store: any Store, _ root: Root, from source: any Byte
     guard magic == Scionic.bundleMagic else {
         throw notABundle
     }
-    let intake = try Intake(store: store, root: root)
+    let intake = try Intake(store: store, root: root, options: options)
     // Chunks that come one after another are held, and taken in together by
     // several threads while the next ones are read, once the record is in.
     // Each frame is read after the chunk frames that are held, and one more
@@ -795,23 +1092,34 @@ public func importBundle(_ store: any Store, _ root: Root, from source: any Byte
     // chunk's, and those are taken here.
     var limit = intake.frameLimit
     var recorded = intake.record != nil
+    var offset = UInt64(Scionic.bundleMagic.count)
+    var framesSeen: UInt64 = 0
     let read = Result<Void, any Error> {
         reading: while true {
             switch try taking.readNext(source, limit: limit) {
-            case .frame where recorded && taking.nextIsChunk:
-                try taking.hold(nil)
             case .frame:
-                // The frame is taken out first, and what came before it is taken
-                // in before it.
-                taking.takeNext(&frame)
-                let intake = try taking.settled()
-                _ = try intake.accept(frame)
-                limit = intake.frameLimit
-                recorded = intake.record != nil
+                let frameLen = UInt64(taking.nextFrameLength)
+                let (nextOffset, overflow) = offset.addingReportingOverflow(4 + frameLen)
+                if overflow {
+                    throw ScionicError.sizeOverflow(field: "bundle offset")
+                }
+                offset = nextOffset
+                framesSeen += 1
+                if recorded && taking.nextIsChunk {
+                    try taking.hold(nil)
+                } else {
+                    // The frame is taken out first, and what came before it is taken
+                    // in before it.
+                    taking.takeNext(&frame)
+                    let intake = try taking.settled()
+                    _ = try intake.accept(frame)
+                    limit = intake.frameLimit
+                    recorded = intake.record != nil
+                }
             case .end:
-                throw invalid("a frame is empty")
-            case .closed:
                 break reading
+            case .closed:
+                throw invalid("a bundle ended before its index")
             }
         }
     }
@@ -819,7 +1127,135 @@ public func importBundle(_ store: any Store, _ root: Root, from source: any Byte
     // one given.
     try taking.finish()
     try read.get()
-    return try intake.finish()
+    let summary = try intake.finish()
+    try verifyStreamBundleFooter(source, root: root, summary: summary, framesEnd: offset, framesSeen: framesSeen)
+    return summary
+}
+
+private func readBundleExact(_ source: any ByteSource, _ buf: inout [UInt8]) throws {
+    let cutShort = invalid("a bundle index or trailer is cut short")
+    do {
+        try buf.withUnsafeMutableBytes { try readExactly(source, $0, endsEarly: cutShort) }
+    } catch {
+        throw streamFailure(error, "read a bundle index")
+    }
+}
+
+/// Validates the sorted bundle index and 28-byte trailer in O(1) memory on a
+/// streaming reader positioned immediately after the `0u32` sentinel.
+private func verifyStreamBundleFooter(
+    _ source: any ByteSource,
+    root: Root,
+    summary: Summary,
+    framesEnd: UInt64,
+    framesSeen: UInt64
+) throws {
+    let alg = root.alg
+    let dlen = alg.digestLen
+    let (s1, o1) = UInt64(1).addingReportingOverflow(summary.folders)
+    let (s2, o2) = s1.addingReportingOverflow(summary.files)
+    let (expectedEntries, o3) = s2.addingReportingOverflow(summary.record.totals.chunks)
+    if o1 || o2 || o3 {
+        throw ScionicError.sizeOverflow(field: "bundle entries")
+    }
+
+    var countBytes = [UInt8](repeating: 0, count: 8)
+    try readBundleExact(source, &countBytes)
+    let entryCount = UInt64(countBytes[0]) << 56
+        | UInt64(countBytes[1]) << 48
+        | UInt64(countBytes[2]) << 40
+        | UInt64(countBytes[3]) << 32
+        | UInt64(countBytes[4]) << 24
+        | UInt64(countBytes[5]) << 16
+        | UInt64(countBytes[6]) << 8
+        | UInt64(countBytes[7])
+    guard entryCount == expectedEntries, entryCount <= framesSeen else {
+        throw invalid("a bundle index entry count does not match the tree")
+    }
+
+    let width = bundleEntryBytes(alg)
+    let rootDigest = root.hash.bytes
+    var raw = [UInt8](repeating: 0, count: width)
+    var prevTag: UInt8 = 0
+    var prevDigest = [UInt8](repeating: 0, count: dlen)
+    for idx in 0..<entryCount {
+        try readBundleExact(source, &raw)
+        let tag = raw[0]
+        let digest = Array(raw[1..<(1 + dlen)])
+        let offPos = 1 + dlen
+        let frameOffset = UInt64(raw[offPos]) << 56
+            | UInt64(raw[offPos + 1]) << 48
+            | UInt64(raw[offPos + 2]) << 40
+            | UInt64(raw[offPos + 3]) << 32
+            | UInt64(raw[offPos + 4]) << 24
+            | UInt64(raw[offPos + 5]) << 16
+            | UInt64(raw[offPos + 6]) << 8
+            | UInt64(raw[offPos + 7])
+        let lenPos = offPos + 8
+        let frameLen = UInt32(raw[lenPos]) << 24
+            | UInt32(raw[lenPos + 1]) << 16
+            | UInt32(raw[lenPos + 2]) << 8
+            | UInt32(raw[lenPos + 3])
+        try validateFrameBounds(alg: alg, framesEnd: framesEnd, tag: tag, frameOffset: frameOffset, frameLen: frameLen)
+        if idx == 0 {
+            guard tag == FrameTag.record,
+                  frameOffset == UInt64(Scionic.bundleMagic.count),
+                  digest == rootDigest else {
+                throw invalid("a bundle index must begin with the tree record at offset 8")
+            }
+        } else {
+            if tag == FrameTag.record {
+                throw invalid("a bundle index holds more than one record")
+            }
+            if tag < prevTag || (tag == prevTag && !bytesLess(prevDigest, digest)) {
+                throw invalid("a bundle index is not strictly sorted by kind and digest")
+            }
+        }
+        prevTag = tag
+        prevDigest = digest
+    }
+
+    var trailer = [UInt8](repeating: 0, count: Scionic.bundleTrailerBytes)
+    try readBundleExact(source, &trailer)
+    let (expectedIndexOffset, idxOverflow) = framesEnd.addingReportingOverflow(12)
+    if idxOverflow {
+        throw ScionicError.sizeOverflow(field: "bundle offset")
+    }
+    let trailerCount = UInt64(trailer[4]) << 56
+        | UInt64(trailer[5]) << 48
+        | UInt64(trailer[6]) << 40
+        | UInt64(trailer[7]) << 32
+        | UInt64(trailer[8]) << 24
+        | UInt64(trailer[9]) << 16
+        | UInt64(trailer[10]) << 8
+        | UInt64(trailer[11])
+    let trailerIndexOffset = UInt64(trailer[12]) << 56
+        | UInt64(trailer[13]) << 48
+        | UInt64(trailer[14]) << 40
+        | UInt64(trailer[15]) << 32
+        | UInt64(trailer[16]) << 24
+        | UInt64(trailer[17]) << 16
+        | UInt64(trailer[18]) << 8
+        | UInt64(trailer[19])
+    guard trailer[0] == alg.code,
+          trailer[1] == 0, trailer[2] == 0, trailer[3] == 0,
+          trailerCount == entryCount,
+          trailerIndexOffset == expectedIndexOffset,
+          Array(trailer[20..<28]) == Scionic.bundleIndexMagic else {
+        throw invalid("a bundle trailer does not match its index")
+    }
+
+    // Refuse any trailing bytes after the trailer.
+    var extra: UInt8 = 0
+    let trailing: Int
+    do {
+        trailing = try withUnsafeMutableBytes(of: &extra) { try readSome(source, $0) }
+    } catch {
+        throw streamFailure(error, "read a bundle trailer")
+    }
+    if trailing != 0 {
+        throw invalid("a bundle has bytes after its trailer")
+    }
 }
 
 // MARK: - Connections
@@ -868,10 +1304,12 @@ final class BufferedSource: ByteSource {
 /// A request comes as a frame does: its length in four bytes, and then its
 /// bytes. The answer goes out as its frames, each with its length before it, and
 /// then a length of zero. Requests are answered one at a time, in the order they
-/// come, and the sink is flushed after each answer.
+/// come, and the sink is flushed before waiting for more input and before
+/// returning.
 ///
-/// A request that is malformed or too long ends the serving with an error. What
-/// is not held is answered with a refusal, and the serving goes on.
+/// A request that is empty, too long, or malformed for a known request kind
+/// ends the serving with an error. What is not held or not supported is
+/// answered with a refusal, and the serving goes on.
 ///
 /// `serve` reads from the connection until it ends, and may read requests before
 /// it answers the ones before them.

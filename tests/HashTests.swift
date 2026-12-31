@@ -1,3 +1,4 @@
+import Foundation
 import XCTest
 @testable import ScionicMerkleTree
 
@@ -15,7 +16,6 @@ final class HashTests: XCTestCase {
         XCTAssertEqual(HashAlg.sha256.maxEntryBytes, 35_244)
         XCTAssertEqual(HashAlg.sha256.recordFixedBytes, 67)
         XCTAssertEqual(HashAlg.sha256.maxRecordBytes, 35_013)
-        XCTAssertEqual(HashAlg.sha256.cidPrefix, [0x01, 0x55, 0x12, 0x20])
         XCTAssertEqual(HashAlg(code: 0x12), .sha256)
         XCTAssertEqual(HashAlg(name: "sha2-256"), .sha256)
 
@@ -27,9 +27,10 @@ final class HashTests: XCTestCase {
         XCTAssertEqual(HashAlg.sha3_512.maxEntryBytes, 35_276)
         XCTAssertEqual(HashAlg.sha3_512.recordFixedBytes, 99)
         XCTAssertEqual(HashAlg.sha3_512.maxRecordBytes, 35_045)
-        XCTAssertEqual(HashAlg.sha3_512.cidPrefix, [0x01, 0x55, 0x14, 0x40])
         XCTAssertEqual(HashAlg(code: 0x14), .sha3_512)
         XCTAssertEqual(HashAlg(name: "sha3-512"), .sha3_512)
+        XCTAssertEqual(Scionic.rootHRP, "nsci")
+        XCTAssertEqual(Scionic.rootVersion, 0x01)
 
         for code: UInt8 in [0x00, 0x11, 0x13, 0x15, 0x16, 0x1e, 0xff] {
             XCTAssertNil(HashAlg(code: code), "code 0x\(String(code, radix: 16)) must be rejected")
@@ -110,25 +111,66 @@ final class HashTests: XCTestCase {
         XCTAssertFalse(min512 < max256)
     }
 
-    func testRootsAreWrittenAsCIDsForBothAlgorithms() throws {
+    func testRootsAreWrittenAsNostrBech32ForBothAlgorithms() throws {
         let sha2Root = Root.of(alg: .sha256, record: bytes("abc"))
         let sha2Text = sha2Root.text
-        XCTAssertEqual(sha2Text.utf8.count, 59)
-        XCTAssertTrue(sha2Text.hasPrefix("bafkrei"), sha2Text)
-        // The CID of the raw bytes "abc", as other tools write it.
-        XCTAssertEqual(sha2Text, "bafkreif2pall7dybz7vecqka3zo24irdwabwdi4wc55jznaq75q7eaavvu")
+        XCTAssertEqual(sha2Text.utf8.count, 66)
+        XCTAssertTrue(sha2Text.hasPrefix("nsci1qyf"), sha2Text)
+        let sha2Bytes = sha2Root.bytes
+        XCTAssertEqual(sha2Bytes.count, 34)
+        XCTAssertEqual(Array(sha2Bytes.prefix(2)), [0x01, 0x12])
+        XCTAssertEqual(Array(sha2Bytes.dropFirst(2)), sha2Root.hash.bytes)
+        XCTAssertEqual(try Root(bytes: sha2Bytes), sha2Root)
         XCTAssertEqual(try Root(text: sha2Text), sha2Root)
-        XCTAssertEqual(try Hash(cid: sha2Text), sha2Root.hash)
         XCTAssertEqual(sha2Root.alg, .sha256)
 
         let sha3Root = Root.of(alg: .sha3_512, record: bytes("abc"))
         let sha3Text = sha3Root.text
-        XCTAssertEqual(sha3Text.utf8.count, 110)
-        XCTAssertTrue(sha3Text.hasPrefix("bafkriq"), sha3Text)
+        XCTAssertEqual(sha3Text.utf8.count, 117)
+        XCTAssertTrue(sha3Text.hasPrefix("nsci1qy2"), sha3Text)
+        let sha3Bytes = sha3Root.bytes
+        XCTAssertEqual(sha3Bytes.count, 66)
+        XCTAssertEqual(Array(sha3Bytes.prefix(2)), [0x01, 0x14])
+        XCTAssertEqual(Array(sha3Bytes.dropFirst(2)), sha3Root.hash.bytes)
+        XCTAssertEqual(try Root(bytes: sha3Bytes), sha3Root)
         XCTAssertEqual(try Root(text: sha3Text), sha3Root)
-        XCTAssertEqual(try Hash(cid: sha3Text), sha3Root.hash)
         XCTAssertEqual(sha3Root.alg, .sha3_512)
         XCTAssertNotEqual(sha2Root, sha3Root)
+
+        // Malformed binary roots are refused strictly.
+        XCTAssertThrowsError(try Root(bytes: []))
+        XCTAssertThrowsError(try Root(bytes: [0x01]))
+        XCTAssertThrowsError(try Root(bytes: Array(sha2Bytes.prefix(33))))
+        XCTAssertThrowsError(try Root(bytes: sha2Bytes + [0]))
+        var wrongVersion = sha2Bytes
+        wrongVersion[0] = 0x02
+        XCTAssertThrowsError(try Root(bytes: wrongVersion))
+        var wrongAlg = sha2Bytes
+        wrongAlg[1] = 0x13 // sha2-512
+        XCTAssertThrowsError(try Root(bytes: wrongAlg))
+        var wrongLen = [UInt8(0x01), 0x12] + [UInt8](repeating: 0, count: 64)
+        XCTAssertThrowsError(try Root(bytes: wrongLen))
+        wrongLen = [UInt8(0x01), 0x14] + [UInt8](repeating: 0, count: 32)
+        XCTAssertThrowsError(try Root(bytes: wrongLen))
+
+        // Legacy CIDv1, CIDv0, wrong HRP, whitespace, and NUL text forms are refused.
+        for bad in [
+            "bafkreif2pall7dybz7vecqka3zo24irdwabwdi4wc55jznaq75q7eaavvu",
+            "bafkqaaa",
+            "QmYwAPJzv5CZsnAzt8auVZRn5W2mN4q8G5n6kM5q9c7x1a",
+            "npub10elfcs4fr0l0r8af98jlmgdh9c8tcxjvz9qkw038js35mp4dma8qzvjptg",
+            " " + sha2Text,
+            sha2Text + "\n",
+            sha2Text + "\0",
+        ] {
+            XCTAssertThrowsError(try Root(text: bad), bad)
+        }
+
+        // Oversized invalid root text is truncated to 120 characters in the error.
+        let huge = String(repeating: "x", count: 500)
+        if case let .invalidRoot(stored)? = assertFails(try Root(text: huge), "invalidRoot") {
+            XCTAssertEqual(stored.count, 120)
+        }
     }
 
     func testOnlyTheOneSpellingOfASupportedRootIsRead() {
@@ -136,59 +178,92 @@ final class HashTests: XCTestCase {
             let text = Root.of(alg: alg, record: bytes("abc")).text
             for other in [
                 text.uppercased(),
+                "N" + String(text.dropFirst()),
                 String(text.dropFirst()),
                 String(text.dropLast()),
-                text + "a",
-                text + "=",
+                text + "q",
                 "",
             ] {
                 XCTAssertThrowsError(try Root(text: other), "\(alg): \(other)")
             }
-            // Non-zero trailing padding bits in the final base32 letter are refused.
+            // Flipping any character breaks the Bech32 checksum.
             var letters = Array(text.utf8)
-            letters[letters.count - 1] = letters.last == UInt8(ascii: "b") ? UInt8(ascii: "c") : UInt8(ascii: "b")
+            letters[letters.count - 1] = letters.last == UInt8(ascii: "q") ? UInt8(ascii: "p") : UInt8(ascii: "q")
             let changed = String(decoding: letters, as: UTF8.self)
             XCTAssertThrowsError(try Root(text: changed), "\(alg): \(changed)")
         }
 
-        let oldLayout = "bafirei" + Root.of(alg: .sha256, record: bytes("abc")).text.dropFirst(7)
-        XCTAssertThrowsError(try Root(text: oldLayout))
-
-        // Unsupported multihash codes (sha2-512 0x13, sha3-256 0x16, blake3 0x1e)
-        // and mismatched digest lengths / wrong codec / CIDv2 are refused.
-        let badRawCIDs: [[UInt8]] = [
-            [0x01, 0x55, 0x13, 0x40] + [UInt8](repeating: 0, count: 64), // sha2-512
-            [0x01, 0x55, 0x16, 0x20] + [UInt8](repeating: 0, count: 32), // sha3-256
-            [0x01, 0x55, 0x1e, 0x20] + [UInt8](repeating: 0, count: 32), // blake3
-            [0x01, 0x55, 0x12, 0x40] + [UInt8](repeating: 0, count: 64), // sha2-256 claiming 64 bytes
-            [0x01, 0x55, 0x14, 0x20] + [UInt8](repeating: 0, count: 32), // sha3-512 claiming 32 bytes
-            [0x01, 0x70, 0x12, 0x20] + [UInt8](repeating: 0, count: 32), // dag-pb codec
-            [0x02, 0x55, 0x12, 0x20] + [UInt8](repeating: 0, count: 32), // CIDv2
+        // Unsupported version / algorithm codes / wrong digest widths encoded in valid Bech32 are refused.
+        let badPayloads: [[UInt8]] = [
+            [0x01, 0x13] + [UInt8](repeating: 0, count: 64), // sha2-512
+            [0x01, 0x16] + [UInt8](repeating: 0, count: 32), // sha3-256
+            [0x01, 0x1e] + [UInt8](repeating: 0, count: 32), // blake3
+            [0x01, 0x12] + [UInt8](repeating: 0, count: 64), // sha2-256 with 64 bytes
+            [0x01, 0x14] + [UInt8](repeating: 0, count: 32), // sha3-512 with 32 bytes
+            [0x00, 0x12] + [UInt8](repeating: 0, count: 32), // version 0
+            [0x02, 0x12] + [UInt8](repeating: 0, count: 32), // version 2
         ]
-        for raw in badRawCIDs {
-            let cid = "b" + base32Lower(raw)
-            XCTAssertThrowsError(try Root(text: cid), cid)
-            XCTAssertThrowsError(try Hash(cid: cid), cid)
+        for raw in badPayloads {
+            let encoded = bech32Encode(Scionic.rootHRP, raw)
+            XCTAssertThrowsError(try Root(text: encoded), encoded)
+            XCTAssertThrowsError(try Root(bytes: raw), encoded)
         }
     }
 
-    func testBase32ReadsBackWhatItWritesAtEveryLength() throws {
-        let all = (0..<68).map { UInt8(($0 * 37) % 251) }
+    func testBech32MatchesBIP173AndNIP19AndRoundTripsAtEveryLength() throws {
+        // BIP-173 empty-data vector and NIP-19 official npub vector.
+        XCTAssertEqual(bech32Encode("a", []), "a12uel5l")
+        XCTAssertEqual(try bech32DecodeLower("a", "a12uel5l"), [])
+        var nip19PK = [UInt8](repeating: 0, count: 32)
+        try hexLowerDecode("7e7e9c42a91bfef19fa929e5fda1b72e0ebc1a4c1141673e2794234d86addf4e", into: &nip19PK)
+        let npub = "npub10elfcs4fr0l0r8af98jlmgdh9c8tcxjvz9qkw038js35mp4dma8qzvjptg"
+        XCTAssertEqual(bech32Encode("npub", nip19PK), npub)
+        XCTAssertEqual(try bech32DecodeLower("npub", npub), nip19PK)
+
+        let all = (0..<72).map { UInt8(($0 * 37) % 251) }
         for length in 0..<all.count {
-            let text = base32Lower(Array(all[..<length]))
-            XCTAssertEqual(try base32LowerDecode(text.utf8), Array(all[..<length]))
+            let text = bech32Encode("nsci", Array(all[..<length]))
+            XCTAssertEqual(try bech32DecodeLower("nsci", text), Array(all[..<length]))
         }
-        XCTAssertEqual(base32Lower(bytes("foobar")), "mzxw6ytboi")
     }
 
-    func testBase32RefusesOtherLettersAndLeftoverBits() throws {
-        for text in ["MZXW6", "mzxw1", "mzxw=", "mz xw", "mzxw6ytbo1"] {
-            XCTAssertThrowsError(try base32LowerDecode(text.utf8), text)
+    func testBech32RefusesBadChecksumCaseHRPAndLeftoverBits() throws {
+        let valid = bech32Encode("nsci", [0x66])
+        XCTAssertEqual(try bech32DecodeLower("nsci", valid), [0x66])
+        assertFails(try bech32DecodeLower("nsci", valid.uppercased()), "invalidBech32")
+        assertFails(try bech32DecodeLower("npub", valid), "invalidBech32")
+        assertFails(try bech32DecodeLower("nsci", "nsci1"), "invalidBech32")
+        assertFails(try bech32DecodeLower("nsci", "nsci1qqqqq"), "invalidBech32")
+        var flipped = Array(valid.utf8)
+        flipped[flipped.count - 1] = flipped.last == UInt8(ascii: "q") ? UInt8(ascii: "p") : UInt8(ascii: "q")
+        assertFails(try bech32DecodeLower("nsci", String(decoding: flipped, as: UTF8.self)), "invalidBech32")
+
+        // Valid Bech32 checksum with a non-zero trailing 5-to-8 padding bit.
+        let alphabet = Array("qpzry9x8gf2tvdw0s3jn54khce6mua7l".utf8)
+        let gen: [UInt32] = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3]
+        func step(_ chk: UInt32, _ v: UInt8) -> UInt32 {
+            let top = chk >> 25
+            var next = ((chk & 0x01ff_ffff) << 5) ^ UInt32(v)
+            for i in 0..<5 where (top >> i) & 1 != 0 { next ^= gen[i] }
+            return next
         }
-        // "my" is one byte and two bits that are zero; "mz" leaves a bit set.
-        XCTAssertEqual(try base32LowerDecode("my".utf8), [0x66])
-        XCTAssertEqual(base32Lower([0x66]), "my")
-        XCTAssertThrowsError(try base32LowerDecode("mz".utf8))
+        let hrpBytes = Array("nsci".utf8)
+        var chk: UInt32 = 1
+        for b in hrpBytes { chk = step(chk, b >> 5) }
+        chk = step(chk, 0)
+        for b in hrpBytes { chk = step(chk, b & 0x1f) }
+        let groups: [UInt8] = [0x66 >> 3, ((0x66 & 0x07) << 2) | 0x01]
+        var badPad: [UInt8] = hrpBytes + [UInt8(ascii: "1")]
+        for g in groups {
+            chk = step(chk, g)
+            badPad.append(alphabet[Int(g)])
+        }
+        for _ in 0..<6 { chk = step(chk, 0) }
+        let polymod = chk ^ 1
+        for i in 0..<6 {
+            badPad.append(alphabet[Int((polymod >> (5 * (5 - i))) & 0x1f)])
+        }
+        assertFails(try bech32DecodeLower("nsci", String(decoding: badPad, as: UTF8.self)), "invalidBech32")
     }
 
     func testHexReadsBackWhatItWritesAndRefusesTheRest() throws {
@@ -215,5 +290,55 @@ final class HashTests: XCTestCase {
             Hash.sha3_512(ArraySlice<UInt8>()).hex,
             "a69f73cca23a9ac5c8b567dc185a756e97c982164fe25859e0d1dcc1475c80a615b2123af1f5f94c11e3e9402c3ac558f500199d95b6d3e301758586281dcd26"
         )
+    }
+
+    func testCodableRoundTripsAndRejectsMalformedInputs() throws {
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+
+        for alg in HashAlg.allCases {
+            let algJSON = try encoder.encode(alg)
+            XCTAssertEqual(String(decoding: algJSON, as: UTF8.self), "\"\(alg.name)\"")
+            XCTAssertEqual(try decoder.decode(HashAlg.self, from: algJSON), alg)
+
+            let hash = Hash.of(alg, bytes("codable-hash"))
+            let hashJSON = try encoder.encode(hash)
+            XCTAssertEqual(String(decoding: hashJSON, as: UTF8.self), "\"\(hash.hex)\"")
+            XCTAssertEqual(try decoder.decode(Hash.self, from: hashJSON), hash)
+
+            let root = Root.of(alg: alg, record: bytes("codable-root"))
+            let rootJSON = try encoder.encode(root)
+            XCTAssertEqual(String(decoding: rootJSON, as: UTF8.self), "\"\(root.text)\"")
+            XCTAssertEqual(try decoder.decode(Root.self, from: rootJSON), root)
+        }
+
+        for chunking in [Chunking.fastCDCv1, Chunking.fastCDC256kV1, try Chunking.fixed(16)] {
+            let chunkingJSON = try encoder.encode(chunking)
+            XCTAssertEqual(String(decoding: chunkingJSON, as: UTF8.self), "\"\(chunking.tag)\"")
+            XCTAssertEqual(try decoder.decode(Chunking.self, from: chunkingJSON), chunking)
+        }
+
+        // Invalid encodings are strictly refused.
+        for badAlg in ["\"sha256\"", "\"SHA2-256\"", "\"blake3\"", "18"] {
+            XCTAssertThrowsError(try decoder.decode(HashAlg.self, from: Data(badAlg.utf8)), badAlg)
+        }
+        let upper256 = "\"\(Hash.sha256(bytes("x")).hex.uppercased())\""
+        for badHash in [upper256, "\"abcd\"", "\"\"", "123"] {
+            XCTAssertThrowsError(try decoder.decode(Hash.self, from: Data(badHash.utf8)), badHash)
+        }
+        for badRoot in ["\"not-a-root\"", "\"bafkreif2pall7dybz7vecqka3zo24irdwabwdi4wc55jznaq75q7eaavvu\"", "42"] {
+            XCTAssertThrowsError(try decoder.decode(Root.self, from: Data(badRoot.utf8)), badRoot)
+        }
+        for badChunking in ["\"fastcdc-v2\"", "\"fixed-0\"", "\"fixed-016\"", "16"] {
+            XCTAssertThrowsError(try decoder.decode(Chunking.self, from: Data(badChunking.utf8)), badChunking)
+        }
+    }
+
+    func testStructLayoutsAvoidInternalPadding() {
+        XCTAssertEqual(MemoryLayout<Hash>.size, 65)
+        XCTAssertEqual(MemoryLayout<ChunkRef>.size, 72)
+        XCTAssertEqual(MemoryLayout<ChunkRef>.stride, 72)
+        XCTAssertEqual(MemoryLayout<Target>.size, 74)
+        XCTAssertEqual(MemoryLayout<Target>.stride, 80)
     }
 }

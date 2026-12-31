@@ -23,13 +23,13 @@ final class LimitsTests: XCTestCase {
     func testEveryRequestSaysHowLongItsAnswerMayBe() throws {
         let (_, source, root) = try sampleTree("limits-fetch")
         let peer = TestPeer(source)
-        try fetch(MemoryStore(), root, from: peer)
+        try fetchFixed(MemoryStore(), root, from: peer)
         let listBytes = Int(try recordOf(source, root).totals.listBytes)
         XCTAssertEqual(peer.wire.requests.count, peer.wire.limits.count)
         for (request, limit) in zip(peer.wire.requests, peer.wire.limits) {
             switch try Request(decoding: request) {
-            case .record:
-                XCTAssertEqual(limit, Scionic.maxRecordBytes)
+            case let .record(asked):
+                XCTAssertEqual(limit, asked.alg.maxRecordBytes)
             case .folder:
                 // A folder's list: no longer than the record leaves room for.
                 XCTAssertLessThanOrEqual(limit, listBytes + 1)
@@ -62,7 +62,7 @@ final class LimitsTests: XCTestCase {
                 }
                 return frames
             }
-            assertFails(try fetch(dest, root, from: peer), "limitExceeded", "\(asked)")
+            assertFails(try fetchFixed(dest, root, from: peer), "limitExceeded", "\(asked)")
             for thing in try contents(dest) {
                 XCTAssertTrue(honest.contains(thing), "\(asked)")
             }
@@ -81,7 +81,7 @@ final class LimitsTests: XCTestCase {
             }
             assertFails(
                 try {
-                    let remote = try Remote(peer: peer, root: root)
+                    let remote = try openRemoteFixed(peer: peer, root: root)
                     _ = try remote.entries(weights, start: 0, count: 2)
                     _ = try remote.entry(weights, name: "model.bin")
                     try remote.read(model, offset: 100, length: 300, to: BytesSink())
@@ -95,7 +95,7 @@ final class LimitsTests: XCTestCase {
         // branch of the list that holds the stretch, and chunks no longer than the
         // branch says they are.
         let peer = TestPeer(source)
-        let remote = try Remote(peer: peer, root: root)
+        let remote = try openRemoteFixed(peer: peer, root: root)
         try remote.read(model, offset: 100, length: 300, to: BytesSink())
         _ = try remote.have(model)
         let limits = peer.wire.limits
@@ -134,7 +134,7 @@ final class LimitsTests: XCTestCase {
         let tree = try treeWithAChunkOfTwoLengths()
         let root = tree.record.root
         let dest = MemoryStore()
-        let intake = try Intake(store: dest, root: root)
+        let intake = try intakeFixed(store: dest, root: root)
         _ = try intake.accept(tree.record.encode())
 
         // A frame that is refused at the door leaves the intake as it was.
@@ -156,14 +156,14 @@ final class LimitsTests: XCTestCase {
         XCTAssertFalse(try dest.has(.chunk, ChunkRef.of(.sha256, tree.whole).hash))
 
         // A new intake goes on from what the store holds, and finds the same.
-        let again = try Intake(store: dest, root: root)
+        let again = try intakeFixed(store: dest, root: root)
         XCTAssertEqual(again.outstanding, 2, "one list and one chunk")
         assertFails(try again.accept(fileListFrame(tree.wrong.encode())))
         assertFails(try again.finish(), "intakeFailed")
 
         // And so does one that is given the lists the other way round.
         let fresh = MemoryStore()
-        let other = try Intake(store: fresh, root: root)
+        let other = try intakeFixed(store: fresh, root: root)
         _ = try other.accept(tree.record.encode())
         _ = try other.accept(folderListFrame(tree.folder.encode()))
         _ = try other.accept(fileListFrame(tree.wrong.encode()))
@@ -188,12 +188,62 @@ final class LimitsTests: XCTestCase {
             let forged = try Record(top: record.top, totals: totals, chunking: record.chunking)
             try source.put(.record, forged.root.hash, forged.encode())
             let dest = MemoryStore()
-            assertFails(try fetch(dest, forged.root, from: TestPeer(source)), "totalsMismatch", "\(totals)")
+            assertFails(try fetchFixed(dest, forged.root, from: TestPeer(source)), "totalsMismatch", "\(totals)")
             // The fetch stopped at the list that went over. That list is not kept,
             // so what is kept fits in what the record said.
             XCTAssertLessThanOrEqual(dest.bytes(.fileList) + dest.bytes(.folderList), totals.listBytes, "\(totals)")
             XCTAssertLessThanOrEqual(UInt64(dest.count(.chunk)), totals.chunks)
             XCTAssertLessThanOrEqual(dest.bytes(.chunk), totals.chunkBytes)
         }
+    }
+
+    func testMostChunksAndRemoteHaveDoNotOverflowNearUInt64Max() throws {
+        // Regression for B-01: fixed-1 with file size near UInt64.max must
+        // clamp to Scionic.maxListItems rather than trapping on overflow.
+        let top = Target(kind: .file, hash: Hash.sha256(bytes("huge-fixed-1")), size: UInt64.max - 2)
+        let record = try Record(
+            top: top,
+            totals: Totals(chunks: 1, chunkBytes: 1, listBytes: 36),
+            chunking: try Chunking.fixed(1)
+        )
+        let root = record.root
+        let encoded = record.encode()
+        final class LimitCapture: Peer {
+            let encoded: [UInt8]
+            var limits: [(tag: UInt8, limit: Int)] = []
+
+            init(_ encoded: [UInt8]) {
+                self.encoded = encoded
+            }
+
+            func ask(_ request: [UInt8], limit: Int, onFrame: (UnsafeRawBufferPointer) throws -> Void) throws {
+                limits.append((request[0], limit))
+                let reply: [UInt8] = request[0] == 0x30 ? encoded : [0x27, 1]
+                try reply.withUnsafeBytes(onFrame)
+            }
+        }
+        let peer = LimitCapture(encoded)
+        let remote = try openRemoteFixed(peer: peer, root: root)
+        assertFails(try remote.have(top), "peer")
+        assertFails(try remote.read(top, offset: 0, length: UInt64.max - 2, to: BytesSink()), "peer")
+        XCTAssertEqual(peer.limits.count, 3)
+        let expectedHave = Int(clamping: UInt64(9) + (Scionic.maxListItems >> 3))
+        XCTAssertEqual(peer.limits[1].tag, 0x39)
+        XCTAssertEqual(peer.limits[1].limit, expectedHave)
+        XCTAssertEqual(peer.limits[2].tag, 0x36)
+        // Direct boundary checks on mostChunksIn near UInt64.max.
+        XCTAssertEqual(mostChunksIn(try Chunking.fixed(1), UInt64.max), Scionic.maxListItems)
+        XCTAssertEqual(mostChunksIn(try Chunking.fixed(1), UInt64.max - 1), Scionic.maxListItems)
+        XCTAssertEqual(mostChunksIn(try Chunking.fixed(1), UInt64.max - 2), Scionic.maxListItems)
+    }
+
+    func testSHA3_512RecordFrameLimitMatchesAlgorithm() throws {
+        let (_, source, root) = try sampleTree("limits-sha3-record", hash: .sha3_512)
+        let dest = MemoryStore()
+        let peer = TestPeer(source)
+        try fetchFixed(dest, root, from: peer)
+        XCTAssertEqual(peer.wire.limits[0], HashAlg.sha3_512.maxRecordBytes)
+        XCTAssertEqual(HashAlg.sha256.maxRecordBytes, Scionic.maxRecordBytes - 32)
+        XCTAssertEqual(HashAlg.sha3_512.maxRecordBytes, Scionic.maxRecordBytes)
     }
 }

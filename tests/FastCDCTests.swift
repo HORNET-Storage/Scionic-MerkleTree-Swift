@@ -48,6 +48,15 @@ final class FastCDCTests: XCTestCase {
         XCTAssertEqual(FastCDC.strictMask.nonzeroBitCount, 23)
         XCTAssertEqual(FastCDC.looseMask.nonzeroBitCount, 19)
         XCTAssertEqual(FastCDC.strictMask & FastCDC.looseMask, FastCDC.looseMask, "the loose mask is part of the strict one")
+
+        XCTAssertEqual(FastCDC.minSize256k, 64 * 1024)
+        XCTAssertEqual(FastCDC.targetSize256k, 256 * 1024)
+        XCTAssertEqual(FastCDC.maxSize256k, 2048 * 1024)
+        XCTAssertEqual(FastCDC.strictMask256k, ~UInt64(0) << 44, "the 256k strict mask is the top 20 bits")
+        XCTAssertEqual(FastCDC.looseMask256k, ~UInt64(0) << 48, "the 256k loose mask is the top 16 bits")
+        XCTAssertEqual(FastCDC.strictMask256k.nonzeroBitCount, 20)
+        XCTAssertEqual(FastCDC.looseMask256k.nonzeroBitCount, 16)
+        XCTAssertEqual(FastCDC.strictMask256k & FastCDC.looseMask256k, FastCDC.looseMask256k)
     }
 
     func testCutBoundsAndDeterminism() {
@@ -74,7 +83,7 @@ final class FastCDCTests: XCTestCase {
         ]
         let corpus = corpusBytes("scionic-fastcdc-v1:test:stream", 20 << 20)
         let chunker = StreamChunker()
-        for chunking in [Chunking.fastCDCv1, try Chunking.fixed(1 << 20)] {
+        for chunking in [Chunking.fastCDCv1, Chunking.fastCDC256kV1, try Chunking.fixed(1 << 20)] {
             for size in sizes {
                 let data = Array(corpus[..<size])
                 let expected = chunking.cut(data).map { Array($0) }
@@ -268,8 +277,45 @@ final class FastCDCTests: XCTestCase {
         XCTAssertEqual(try Chunking.fixed(5).cut(data).map { Array($0) }, [[0, 1, 2, 3, 4], [5, 6, 7, 8, 9]])
         XCTAssertEqual(try Chunking.fixed(16).cut(data).map { Array($0) }, [data])
         XCTAssertEqual(Chunking.fastCDCv1.cut(data).map { Array($0) }, [data])
+        XCTAssertEqual(Chunking.fastCDC256kV1.cut(data).map { Array($0) }, [data])
         XCTAssertThrowsError(try Chunking.fixed(0))
         XCTAssertNoThrow(try Chunking.fixed(UInt32(FastCDC.maxSize)))
         XCTAssertThrowsError(try Chunking.fixed(UInt32(FastCDC.maxSize) + 1))
+    }
+
+    func testFastCDC256kBoundaryThreadsAndBoundsMatchPlainDefinition() {
+        let corpus = corpusBytes("scionic-fastcdc-256k-v1:test:parity", 6 << 20)
+        // Plain-vs-fast boundary parity across starts and edges.
+        for start in stride(from: 0, to: corpus.count - FastCDC.maxSize256k, by: 65_537) {
+            corpus[start...].withUnsafeBytes { raw in
+                XCTAssertEqual(fastCDC256kBoundary(raw), fastCDC256kBoundaryPlain(raw))
+            }
+        }
+        // Multi-threaded parity across thread counts and ended flags.
+        for ended in [true, false] {
+            let expected = corpus.withUnsafeBytes { fastCDC256kLengths($0, ended: ended, threads: 1) }
+            if ended {
+                XCTAssertEqual(expected, lengths(.fastCDC256kV1, corpus))
+                let mean = corpus.count / expected.count
+                XCTAssertTrue((128 * 1024)...(512 * 1024) ~= mean, "mean 256k chunk size \(mean)")
+                for (idx, len) in expected.enumerated() {
+                    if idx < expected.count - 1 {
+                        XCTAssertGreaterThan(len, FastCDC.minSize256k)
+                    }
+                    XCTAssertLessThanOrEqual(len, FastCDC.maxSize256k)
+                }
+            }
+            for threads in [2, 3, 7] {
+                XCTAssertEqual(corpus.withUnsafeBytes { fastCDC256kLengths($0, ended: ended, threads: threads) }, expected)
+            }
+        }
+        // 5 MiB of zeros never matches either mask: forced cuts at 2 MiB + 2 MiB + 1 MiB.
+        XCTAssertEqual(lengths(.fastCDC256kV1, [UInt8](repeating: 0, count: 5 << 20)), [2 << 20, 2 << 20, 1 << 20])
+        // Small inputs up to minSize256k are single chunks.
+        for size in [1, 100, FastCDC.minSize256k - 1, FastCDC.minSize256k] {
+            let data = corpusBytes("scionic-fastcdc-256k-v1:small", size)
+            XCTAssertEqual(Chunking.fastCDC256kV1.cut(data).map { Array($0) }, [data])
+        }
+        XCTAssertTrue(Chunking.fastCDC256kV1.cut([]).isEmpty)
     }
 }

@@ -23,7 +23,7 @@ final class QuickStartExample: XCTestCase {
         // alone: not on where the folder is, what it is called, or how many
         // threads built it.
         let root = try build(store, path: "models/my-model")
-        print(root) // bafkrei...
+        print(root) // nsci1qyf...
 
         // Verify everything the store holds for that root: every list, every chunk.
         let summary = try verify(store, root)
@@ -40,7 +40,7 @@ final class QuickStartExample: XCTestCase {
 
         // The root is the one that the Go and Rust libraries give the same folder.
         XCTAssertEqual(printed, [
-            "bafkreihv7xtty7j5gknfdi3ggwfjgzukcxjw2f2gbjss5bknyqsogdd6nq",
+            "nsci1qyf0tl08837n6v562x3kvdv2jdng59wnd5t5vzn996z5m3pyuvx8umqlqjvdf",
             "2 files, 3145743 bytes",
             "config.json holds 15 bytes",
         ])

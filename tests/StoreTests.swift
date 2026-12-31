@@ -181,8 +181,8 @@ final class StoreTests: XCTestCase {
         XCTAssertEqual(store.count(.folderList), 10)
         XCTAssertEqual(store.count(.chunk), 152)
 
-        let summary256 = try verify(store, root256, options: VerifyOptions(rechunk: true))
-        let summary512 = try verify(store, root512, options: VerifyOptions(rechunk: true))
+        let summary256 = try verifyFixed(store, root256, rechunk: true)
+        let summary512 = try verifyFixed(store, root512, rechunk: true)
         XCTAssertEqual(summary256.files, summary512.files)
         XCTAssertEqual(summary256.folders, summary512.folders)
         XCTAssertEqual(summary256.record.top.size, summary512.record.top.size)

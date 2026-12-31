@@ -75,7 +75,7 @@ final class ReadTests: XCTestCase {
         var root = try builder.finish(top: folder)
         // To hold and to check, it is a tree like any other: 101 small lists.
         XCTAssertEqual(store.count(.folderList), 101)
-        XCTAssertEqual(try verify(store, root).folders, 101)
+        XCTAssertEqual(try verifyFixed(store, root).folders, 101)
 
         // Written out, it would be more folders than there are numbers for.
         // They are counted, each folder once, before anything is made.
@@ -142,6 +142,8 @@ final class ReadTests: XCTestCase {
             }
         }
         XCTAssertEqual(try readFile(store, file), data)
+        XCTAssertEqual(try readFile(store, file, maxBytes: UInt64(data.count)), data)
+        assertFails(try readFile(store, file, maxBytes: UInt64(data.count - 1)), "limitExceeded")
         let out = BytesSink()
         assertFails(try readRange(store, file, offset: 0, length: 101, to: out))
         assertFails(try readRange(store, file, offset: 101, length: 0, to: out))
@@ -162,6 +164,8 @@ final class ReadTests: XCTestCase {
         assertFails(try readFile(store, file, to: out), "missing")
         XCTAssertTrue(out.bytes.isEmpty, "never a shorter file")
         assertFails(try readFile(store, file))
+        // The maxBytes cap is checked before any chunk is read (even when a chunk is missing).
+        assertFails(try readFile(store, file, maxBytes: 99), "limitExceeded")
         for (offset, length): (UInt64, UInt64) in [(40, 10), (48, 1), (63, 1), (0, 100), (60, 40)] {
             assertFails(try readRange(store, file, offset: offset, length: length, to: out))
             XCTAssertTrue(out.bytes.isEmpty, "\(offset)+\(length)")
@@ -182,6 +186,7 @@ final class ReadTests: XCTestCase {
         try store.remove(.chunk, chunk.hash)
         try store.put(.chunk, chunk.hash, honest)
         XCTAssertEqual(try readFile(store, file), data)
+        XCTAssertEqual(try readFile(store, file, maxBytes: 100), data)
     }
 
     func testAPathIsFoundOrItIsNot() throws {

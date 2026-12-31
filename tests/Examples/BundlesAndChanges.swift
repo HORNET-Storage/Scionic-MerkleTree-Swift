@@ -59,8 +59,8 @@ final class BundlesAndChangesExample: XCTestCase {
             print(change.path)
         }
 
-        // The new release as one file: the record, then every list and every
-        // chunk once.
+        // The new release as one streaming + indexed-seekable file: frames first
+        // for zero-seek streaming verification, followed by a sorted lookup index.
         try Data().write(to: URL(fileURLWithPath: "release-2.bundle"))
         let bundle = try FileHandle(forWritingTo: URL(fileURLWithPath: "release-2.bundle"))
         try exportBundle(store, newer, to: FileSink(bundle))
@@ -72,6 +72,11 @@ final class BundlesAndChangesExample: XCTestCase {
         let summary = try importBundle(elsewhere, newer, from: FileSource(reading))
         try reading.close()
         print(summary.files, "files arrived")
+
+        // Or open the bundle directly as a read-only random-access Store without unpacking:
+        let archive = try BundleStore(path: "release-2.bundle")
+        XCTAssertEqual(archive.root, newer)
+        archive.close()
 
         XCTAssertEqual(printed, ["LICENSE", "README.md", "3 files arrived"])
     }

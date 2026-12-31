@@ -17,8 +17,8 @@ final class SyncTests: XCTestCase {
         let (_, source, root) = try sampleTree("sync-whole")
         let dest = MemoryStore()
         let peer = TestPeer(source)
-        let summary = try fetch(dest, root, from: peer)
-        XCTAssertEqual(summary, try verify(dest, root))
+        let summary = try fetchFixed(dest, root, from: peer)
+        XCTAssertEqual(summary, try verifyFixed(dest, root))
         XCTAssertEqual(try contents(dest), try contents(source))
 
         // Each thing came once: the record, 5 folders, 6 files, 76 chunks.
@@ -59,7 +59,7 @@ final class SyncTests: XCTestCase {
     func testChunksAreAskedForByTheirFileAndTheirNumbers() throws {
         let (_, source, root) = try sampleTree("sync-numbers")
         let peer = TestPeer(source)
-        try fetch(MemoryStore(), root, from: peer)
+        try fetchFixed(MemoryStore(), root, from: peer)
         let model = try targetAt(source, root, "weights/model.bin")
         // The file has 63 chunks, and two names. All of its chunks are asked for
         // once, in one request of 46 bytes (tag + alg + 32-byte hash + start + count).
@@ -80,7 +80,7 @@ final class SyncTests: XCTestCase {
         let source = MemoryStore()
         let first = try build(source, path: folder, options: smallOptions())
         let dest = MemoryStore()
-        try fetch(dest, first, from: TestPeer(source))
+        try fetchFixed(dest, first, from: TestPeer(source))
 
         // A second tree: one chunk of one file changed, a file that is there
         // already under another name, and one new file of two chunks.
@@ -92,7 +92,7 @@ final class SyncTests: XCTestCase {
         let second = try build(source, path: folder, options: smallOptions())
 
         let peer = TestPeer(source)
-        try fetch(dest, second, from: peer)
+        try fetchFixed(dest, second, from: peer)
         // The record, the two folders on the way to the changes, the lists of the
         // changed file and the new one, and three chunks.
         XCTAssertEqual(peer.wire.framesOf(FrameTag.record), 1)
@@ -102,12 +102,12 @@ final class SyncTests: XCTestCase {
         // The one changed chunk of the file was asked for by its number.
         let changed = try targetAt(source, second, "weights/model.bin")
         XCTAssertTrue(peer.wire.requests.contains(Request.chunks(file: changed.hash, start: 20, count: 1).encode()))
-        _ = try verify(dest, first)
-        _ = try verify(dest, second)
+        _ = try verifyFixed(dest, first)
+        _ = try verifyFixed(dest, second)
 
         // A tree that is held whole is not asked about at all.
         let idle = TestPeer(source)
-        try fetch(dest, second, from: idle)
+        try fetchFixed(dest, second, from: idle)
         XCTAssertTrue(idle.wire.requests.isEmpty)
     }
 
@@ -120,9 +120,9 @@ final class SyncTests: XCTestCase {
             try dest.put(.chunk, item.hash, XCTUnwrap(source.get(.chunk, item.hash)))
         }
         let peer = TestPeer(source)
-        try fetch(dest, root, from: peer)
+        try fetchFixed(dest, root, from: peer)
         XCTAssertEqual(peer.wire.framesOf(FrameTag.chunk), 76 - 63)
-        _ = try verify(dest, root)
+        _ = try verifyFixed(dest, root)
     }
 
     func testAFetchThatStopsGoesOnFromWhatIsHeld() throws {
@@ -135,21 +135,21 @@ final class SyncTests: XCTestCase {
             left -= keep
             return Array(frames.prefix(keep))
         }
-        assertFails(try fetch(dest, root, from: flaky), "peer")
+        assertFails(try fetchFixed(dest, root, from: flaky), "peer")
         XCTAssertEqual(flaky.wire.frames.count, 30)
-        assertFails(try verify(dest, root), "missing")
+        assertFails(try verifyFixed(dest, root), "missing")
 
         let peer = TestPeer(source)
-        try fetch(dest, root, from: peer)
+        try fetchFixed(dest, root, from: peer)
         XCTAssertEqual(peer.wire.frames.count, 88 - 30, "nothing came twice")
         XCTAssertEqual(peer.wire.framesOf(FrameTag.record), 0)
-        _ = try verify(dest, root)
+        _ = try verifyFixed(dest, root)
     }
 
     func testOneNameIsLookedUpWithoutTheFolder() throws {
         let (_, source, root) = try sampleTree("sync-name")
         let peer = TestPeer(source)
-        let remote = try Remote(peer: peer, root: root)
+        let remote = try openRemoteFixed(peer: peer, root: root)
         XCTAssertEqual(remote.record, try recordOf(source, root))
         for path in ["readme.txt", "weights", "weights/model.bin", "weights/shards/a.bin", "nothing-here"] {
             XCTAssertEqual(try remote.lookup(path), try lookup(source, root, path: path), path)
@@ -171,7 +171,7 @@ final class SyncTests: XCTestCase {
         let model = try targetAt(source, root, "weights/model.bin")
         let content = corpusBytes("model", 1_000)
         var peer = TestPeer(source)
-        var remote = try Remote(peer: peer, root: root)
+        var remote = try openRemoteFixed(peer: peer, root: root)
         var out = BytesSink()
         try remote.read(model, offset: 100, length: 333, to: out)
         XCTAssertEqual(out.bytes, Array(content[100..<433]))
@@ -183,7 +183,7 @@ final class SyncTests: XCTestCase {
         XCTAssertTrue(peer.wire.requests.contains(Request.chunks(file: model.hash, start: 6, count: 22).encode()))
 
         peer = TestPeer(source)
-        remote = try Remote(peer: peer, root: root)
+        remote = try openRemoteFixed(peer: peer, root: root)
         for (offset, length): (UInt64, UInt64) in [(0, 1), (0, 16), (15, 2), (16, 16), (999, 1), (992, 8), (0, 1_000), (500, 0), (1_000, 0)] {
             out = BytesSink()
             try remote.read(model, offset: offset, length: length, to: out)
@@ -201,7 +201,7 @@ final class SyncTests: XCTestCase {
         let (_, source, root) = try sampleTree("sync-every-stretch")
         let shard = try targetAt(source, root, "weights/shards/a.bin")
         let content = corpusBytes("shard-a", 100)
-        let remote = try Remote(peer: TestPeer(source), root: root)
+        let remote = try openRemoteFixed(peer: TestPeer(source), root: root)
         for offset in 0..<100 {
             for length in 1...(100 - offset) {
                 let out = BytesSink()
@@ -218,7 +218,7 @@ final class SyncTests: XCTestCase {
         let model = try targetAt(source, root, "weights/model.bin")
         let all = try folderOf(source, weights)
         XCTAssertEqual(all.count, 3)
-        let remote = try Remote(peer: TestPeer(source), root: root)
+        let remote = try openRemoteFixed(peer: TestPeer(source), root: root)
 
         let listed = try remote.entries(weights, start: 0, count: 10)
         XCTAssertEqual([listed.total, listed.start], [3, 0])
@@ -243,7 +243,7 @@ final class SyncTests: XCTestCase {
         for gone in [3, 7, 62] {
             try source.remove(.chunk, list.items[gone].hash)
         }
-        let remote = try Remote(peer: TestPeer(source), root: root)
+        let remote = try openRemoteFixed(peer: TestPeer(source), root: root)
         let map = try remote.have(model)
         XCTAssertEqual([map.count, map.held], [63, 60])
         XCTAssertEqual((0..<63).filter { !map.get($0) }, [3, 7, 62])
@@ -256,36 +256,38 @@ final class SyncTests: XCTestCase {
         let bundle = BytesSink()
         try exportBundle(source, root, to: bundle)
         XCTAssertEqual(Array(bundle.bytes.prefix(8)), Scionic.bundleMagic)
-        // Each thing once: 88 frames, each with four bytes for its length.
+        // Each thing once: 88 frames (with 4-byte length each, 87 1-byte tags),
+        // followed by 4-byte sentinel + 8-byte count + 88*45-byte index + 28-byte trailer.
         let bytesKept = Stored.allCases.reduce(UInt64(0)) { $0 + source.bytes($1) }
-        XCTAssertEqual(UInt64(bundle.bytes.count), 8 + bytesKept + 88 * 4 + 87)
+        let footerBytes: UInt64 = 12 + 88 * 45 + UInt64(Scionic.bundleTrailerBytes)
+        XCTAssertEqual(UInt64(bundle.bytes.count), 8 + bytesKept + 88 * 4 + 87 + footerBytes)
 
         let dest = MemoryStore()
-        let summary = try importBundle(dest, root, from: BytesSource(bundle.bytes))
-        XCTAssertEqual(summary, try verify(dest, root))
+        let summary = try importBundleFixed(dest, root, from: BytesSource(bundle.bytes))
+        XCTAssertEqual(summary, try verifyFixed(dest, root))
         XCTAssertEqual(try contents(dest), try contents(source))
         // Into a store that holds it all already: nothing is kept twice.
-        try importBundle(dest, root, from: BytesSource(bundle.bytes))
+        try importBundleFixed(dest, root, from: BytesSource(bundle.bytes))
         XCTAssertEqual(try contents(dest), try contents(source))
 
         // A bundle as a file on disk.
         let path = temp.join("tree.bundle")
         try exportBundle(source, root, to: createFileAt(path))
         let fromDisk = MemoryStore()
-        try importBundle(fromDisk, root, from: openFileAt(path))
+        try importBundleFixed(fromDisk, root, from: openFileAt(path))
         XCTAssertEqual(try contents(fromDisk), try contents(source))
 
         // A bundle that stops early leaves a tree that is not whole, and says so.
         for cut in [0, 7, 8, 9, 200, bundle.bytes.count - 1] {
-            assertFails(try importBundle(MemoryStore(), root, from: BytesSource(Array(bundle.bytes[..<cut]))), nil, "cut at \(cut)")
+            assertFails(try importBundleFixed(MemoryStore(), root, from: BytesSource(Array(bundle.bytes[..<cut]))), nil, "cut at \(cut)")
         }
         // A stream that is no bundle.
         var other = bundle.bytes
         other[0] ^= 1
-        assertFails(try importBundle(MemoryStore(), root, from: BytesSource(other)))
+        assertFails(try importBundleFixed(MemoryStore(), root, from: BytesSource(other)))
         // A bundle of one tree is not taken for another.
         let wrong = Root.of(alg: .sha256, record: bytes("another tree"))
-        assertFails(try importBundle(MemoryStore(), wrong, from: BytesSource(bundle.bytes)), "hashMismatch")
+        assertFails(try importBundleFixed(MemoryStore(), wrong, from: BytesSource(bundle.bytes)), "hashMismatch")
     }
 
     func testAResponderSaysWhatItDoesNotHoldAndWhatLiesOutside() throws {
@@ -350,9 +352,30 @@ final class SyncTests: XCTestCase {
         XCTAssertEqual(some.dropFirst().first?.first, FrameTag.chunk)
         XCTAssertEqual(try Frame(decoding: some[2]), .refused(.notHeld))
 
-        // A request that is malformed is an error, and gets no frame.
+        // An unknown request tag within Scionic.maxRequestBytes gets Refusal.notSupported.
+        let maxUnknown = [UInt8](repeating: 0xFF, count: Scionic.maxRequestBytes)
+        for unknownReq: [UInt8] in [[0x3A], [UInt8](repeating: 0x3A, count: 33), maxUnknown] {
+            var got: [[UInt8]] = []
+            try responder.answer(unknownReq) { got.append(Array($0)) }
+            XCTAssertEqual(got.count, 1)
+            XCTAssertEqual(try Frame(decoding: got[0]), .refused(.notSupported))
+        }
+        // A client receiving Refusal.notSupported surfaces a distinct Peer error.
+        let unsupportedPeer = ScriptedPeer { _ in [[0x27, 3]] }
+        if case let .peer(detail)? = assertFails(try openRemoteFixed(peer: unsupportedPeer, root: root), "peer") {
+            XCTAssertTrue(detail.contains("does not support"), detail)
+        }
+
+        // A request that is empty, too long, or a malformed known request is an error, and gets no frame.
+        let overlongUnknown = [UInt8](repeating: 0x3A, count: Scionic.maxRequestBytes + 1)
         var count = 0
-        for request: [UInt8] in [[], [0x30], [UInt8](repeating: 0x3A, count: 33), [UInt8](repeating: 0x37, count: 44)] {
+        for request: [UInt8] in [
+            [],
+            [0x30],
+            [UInt8](repeating: 0x30, count: 33),
+            [UInt8](repeating: 0x37, count: 44),
+            overlongUnknown,
+        ] {
             assertFails(try responder.answer(request) { _ in count += 1 })
         }
         XCTAssertEqual(count, 0)
@@ -366,8 +389,8 @@ final class SyncTests: XCTestCase {
         // Whole-tree fetch over TestPeer.
         let dest = MemoryStore()
         let peer = TestPeer(source)
-        let summary = try fetch(dest, root, from: peer)
-        XCTAssertEqual(summary, try verify(dest, root, options: VerifyOptions(rechunk: true)))
+        let summary = try fetchFixed(dest, root, from: peer)
+        XCTAssertEqual(summary, try verifyFixed(dest, root, rechunk: true))
         XCTAssertEqual(try contents(dest), try contents(source))
 
         // SHA3-512 chunks request is 78 bytes (tag + alg + 64-byte hash + start + count).
@@ -382,7 +405,7 @@ final class SyncTests: XCTestCase {
         XCTAssertEqual(forModel.first?.count, 78)
 
         // Remote lookup, byte-range read, entries listing, and have map.
-        let remote = try Remote(peer: TestPeer(source), root: root)
+        let remote = try openRemoteFixed(peer: TestPeer(source), root: root)
         XCTAssertEqual(try remote.lookup("weights/model.bin")?.target, model)
         XCTAssertNil(try remote.lookup("weights/absent"))
         let out = BytesSink()
@@ -397,8 +420,199 @@ final class SyncTests: XCTestCase {
         try exportBundle(source, root, to: bundle)
         XCTAssertEqual(Array(bundle.bytes.prefix(8)), Scionic.bundleMagic)
         let imported = MemoryStore()
-        let importedSummary = try importBundle(imported, root, from: BytesSource(bundle.bytes))
+        let importedSummary = try importBundleFixed(imported, root, from: BytesSource(bundle.bytes))
         XCTAssertEqual(importedSummary, summary)
         XCTAssertEqual(try contents(imported), try contents(source))
+    }
+
+    func testIndexedBundleStoreServesRandomAccessAndRejectsCorruption() throws {
+        let temp = try TempDir("bundle-store")
+        let payload = corpusBytes("bundle-store-payload", 3 << 20)
+        for (alg, chunking) in [
+            (HashAlg.sha256, Chunking.fastCDCv1),
+            (HashAlg.sha256, Chunking.fastCDC256kV1),
+            (HashAlg.sha3_512, Chunking.fastCDC256kV1),
+        ] {
+            let source = MemoryStore()
+            let builder = Builder(store: source, chunking: chunking, hash: alg)
+            let small = try builder.file(bytes: bytes("hello scionic"))
+            let big = try builder.file(bytes: payload)
+            let empty = try builder.file(bytes: [])
+            let top = try builder.folder([
+                Entry(name: "big.bin", target: big),
+                Entry(name: "empty.bin", target: empty),
+                Entry(name: "hello.txt", target: small),
+            ])
+            let root = try builder.finish(top: top)
+
+            let path = temp.join("\(alg.name)-\(chunking.tag).bundle")
+            let sink = try createFileAt(path)
+            try exportBundle(source, root, to: sink)
+            sink.close()
+
+            // Open directly from disk with zero unpacking.
+            let bundleStore = try BundleStore(path: path)
+            XCTAssertEqual(bundleStore.root, root)
+            XCTAssertEqual(bundleStore.alg, alg)
+            let summary = try verify(bundleStore, root)
+            XCTAssertEqual(bundleStore.entryCount, 1 + summary.folders + summary.files + summary.record.totals.chunks)
+
+            // Lookup, whole-file read, and range read straight from BundleStore.
+            let found = try XCTUnwrap(lookup(bundleStore, root, path: "big.bin"))
+            XCTAssertEqual(try readFile(bundleStore, found.target), payload)
+            let slice = BytesSink()
+            try readRange(bundleStore, found.target, offset: 700_000, length: 123_456, to: slice)
+            XCTAssertEqual(slice.bytes, Array(payload[700_000..<823_456]))
+            let foundEmpty = try XCTUnwrap(lookup(bundleStore, root, path: "empty.bin"))
+            XCTAssertTrue(try readFile(bundleStore, foundEmpty.target).isEmpty)
+
+            // Serve a Responder directly from BundleStore to both Remote and fetch.
+            let peer = Responder(bundleStore)
+            let remote = try Remote(peer: peer, root: root)
+            let remoteSlice = BytesSink()
+            try remote.read(found.target, offset: 1_000_000, length: 4096, to: remoteSlice)
+            XCTAssertEqual(remoteSlice.bytes, Array(payload[1_000_000..<1_004_096]))
+
+            let mirror = MemoryStore()
+            let fetched = try fetch(mirror, root, from: peer)
+            XCTAssertEqual(fetched, summary)
+            XCTAssertEqual(try contents(mirror), try contents(source))
+
+            // BundleStore is strictly read-only.
+            assertFails(try bundleStore.put(.chunk, Hash.of(alg, bytes("x")), bytes("x")), "invalidData")
+            assertFails(try bundleStore.remove(.record, root.hash), "invalidData")
+
+            // Closing a BundleStore is idempotent and subsequent reads fail cleanly.
+            bundleStore.close()
+            bundleStore.close()
+            assertFails(try bundleStore.get(.record, root.hash), "invalidData")
+
+            // Also test in-memory BundleStore(bytes:) and corruptions.
+            let raw = Array(try Data(contentsOf: URL(fileURLWithPath: path)))
+            let memStore = try BundleStore(bytes: raw)
+            XCTAssertEqual(memStore.root, root)
+            XCTAssertEqual(try verify(memStore, root), summary)
+
+            // Trailing garbage byte refused by both importBundle and BundleStore.
+            var withTail = raw
+            withTail.append(0)
+            assertFails(try importBundle(MemoryStore(), root, from: BytesSource(withTail)), "invalidData")
+            assertFails(try BundleStore(bytes: withTail), "invalidData")
+
+            // Corrupt trailer magic refused.
+            var badMagic = raw
+            badMagic[badMagic.count - 1] ^= 1
+            assertFails(try importBundle(MemoryStore(), root, from: BytesSource(badMagic)), "invalidData")
+            assertFails(try BundleStore(bytes: badMagic), "invalidData")
+
+            // Corrupt reserved byte in trailer refused.
+            var badReserved = raw
+            let trailerStart = badReserved.count - Scionic.bundleTrailerBytes
+            badReserved[trailerStart + 1] = 1
+            assertFails(try importBundle(MemoryStore(), root, from: BytesSource(badReserved)), "invalidData")
+            assertFails(try BundleStore(bytes: badReserved), "invalidData")
+
+            // Unsorted index entries refused on streaming import.
+            if memStore.entryCount >= 3 {
+                let entryWidth = 1 + alg.digestLen + 8 + 4
+                let indexOffset = Int(raw[(trailerStart + 12)..<(trailerStart + 20)].reduce(UInt64(0)) { $0 << 8 | UInt64($1) })
+                var unsorted = raw
+                let e1 = indexOffset + entryWidth
+                let e2 = indexOffset + 2 * entryWidth
+                let copy1 = Array(unsorted[e1..<e2])
+                let copy2 = Array(unsorted[e2..<(e2 + entryWidth)])
+                unsorted.replaceSubrange(e1..<e2, with: copy2)
+                unsorted.replaceSubrange(e2..<(e2 + entryWidth), with: copy1)
+                assertFails(try importBundle(MemoryStore(), root, from: BytesSource(unsorted)), "invalidData")
+            }
+        }
+    }
+
+    func testFetchFileSyncsSingleFilesVerifiesChunksAndSkipsHeld() throws {
+        let data = corpusBytes("fetch-file-data", 2 << 20)
+        for (alg, chunking) in [
+            (HashAlg.sha256, Chunking.fastCDCv1),
+            (HashAlg.sha256, Chunking.fastCDC256kV1),
+            (HashAlg.sha3_512, Chunking.fastCDC256kV1),
+        ] {
+            let source = MemoryStore()
+            let builder = Builder(store: source, chunking: chunking, hash: alg)
+            let file = try builder.file(bytes: data)
+            let empty = try builder.file(bytes: [])
+            let sourceList = try fileOf(source, file)
+
+            // Full fetch of a single file into an empty store (no root needed!).
+            let dest = MemoryStore()
+            let peer = TestPeer(source)
+            let fetched = try fetchFile(dest, file, chunking: chunking, from: peer)
+            XCTAssertEqual(fetched, sourceList)
+            XCTAssertEqual(try readFile(dest, file), data)
+            XCTAssertEqual(dest.count(.record), 0)
+            XCTAssertEqual(dest.count(.folderList), 0)
+
+            // Empty file fetch works cleanly.
+            let emptyList = try fetchFile(dest, empty, chunking: chunking, from: peer)
+            XCTAssertTrue(emptyList.items.isEmpty)
+            XCTAssertTrue(try readFile(dest, empty).isEmpty)
+
+            // Partial store skips already-held chunks and fetches only missing ones.
+            let partial = MemoryStore()
+            let firstChunk = sourceList.items[0]
+            let firstBytes = try XCTUnwrap(source.get(.chunk, firstChunk.hash))
+            try partial.put(.chunk, firstChunk.hash, firstBytes)
+            let partialPeer = TestPeer(source)
+            try fetchFile(partial, file, chunking: chunking, from: partialPeer)
+            XCTAssertEqual(try readFile(partial, file), data)
+            let askedStart0 = try partialPeer.wire.requests.contains { raw in
+                if case .chunks(_, let start, _) = try Request(decoding: raw) {
+                    return start == 0
+                }
+                return false
+            }
+            XCTAssertFalse(askedStart0)
+        }
+
+        // Repeated chunks within a file (fixed-16 opt-in vs default refusal).
+        let fixed = try Chunking.fixed(16)
+        let source = MemoryStore()
+        let builder = Builder(store: source, chunking: fixed)
+        let block = corpusBytes("repeat-chunk", 16)
+        let repeatedData = block + block + bytes("tail")
+        let repeated = try builder.file(bytes: repeatedData)
+        let peer = TestPeer(source)
+        assertFails(try fetchFile(MemoryStore(), repeated, chunking: fixed, from: peer), "invalidData")
+        let dest = MemoryStore()
+        try fetchFile(dest, repeated, chunking: fixed, from: peer, options: fixedIntake)
+        XCTAssertEqual(try readFile(dest, repeated), repeatedData)
+
+        // Tampered chunk from peer is rejected and never stored.
+        let badPeer = ScriptedPeer { raw in
+            switch try! Request(decoding: raw) {
+            case let .file(h):
+                return [fileListFrame(try! source.get(.fileList, h)!)]
+            case .chunks:
+                return [chunkFrame([UInt8](repeating: 0xff, count: 16))]
+            default:
+                return []
+            }
+        }
+        let clean = MemoryStore()
+        assertFails(try fetchFile(clean, repeated, chunking: fixed, from: badPeer, options: fixedIntake))
+        XCTAssertEqual(clean.count(.chunk), 0)
+
+        // A lying file list that claims a different length for an already-held sound
+        // chunk must fail with sizeMismatch WITHOUT deleting the sound chunk.
+        let soundStore = MemoryStore()
+        let soundBytes = bytes("0123456789abcdef")
+        let soundHash = Hash.sha256(soundBytes)
+        try soundStore.put(.chunk, soundHash, soundBytes)
+        let lyingList = try FileList(alg: .sha256, items: [ChunkRef(hash: soundHash, length: 8)])
+        let lyingBytes = lyingList.encode()
+        let lyingPeer = ScriptedPeer { _ in [fileListFrame(lyingBytes)] }
+        assertFails(
+            try fetchFile(soundStore, lyingList.target, chunking: fixed, from: lyingPeer, options: fixedIntake),
+            "sizeMismatch"
+        )
+        XCTAssertEqual(try soundStore.get(.chunk, soundHash), soundBytes)
     }
 }

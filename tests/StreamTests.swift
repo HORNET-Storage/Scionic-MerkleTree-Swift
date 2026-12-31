@@ -51,10 +51,10 @@ final class StreamTests: XCTestCase {
         for (toServer, toClient) in [(Scionic.requestsAheadBytes, 1), (Scionic.requestsAheadBytes, 100), (1 << 20, 1 << 20)] {
             let dest = MemoryStore()
             let (summary, _, served) = connected(source, toServer: toServer, toClient: toClient) { peer in
-                try fetch(dest, root, from: peer)
+                try fetchFixed(dest, root, from: peer)
             }
             XCTAssertNil(served)
-            XCTAssertEqual(try summary.get(), try verify(dest, root))
+            XCTAssertEqual(try summary.get(), try verifyFixed(dest, root))
             XCTAssertEqual(try contents(dest), try contents(source))
         }
     }
@@ -63,7 +63,7 @@ final class StreamTests: XCTestCase {
         let (_, source, root) = try sampleTree("stream-parts")
         let content = corpusBytes("model", 1_000)
         let (asked, _, served) = connected(source, toServer: Scionic.requestsAheadBytes, toClient: 7) { peer in
-            let remote = try Remote(peer: peer, root: root)
+            let remote = try openRemoteFixed(peer: peer, root: root)
             XCTAssertEqual(remote.record, try recordOf(source, root))
             let model = try XCTUnwrap(remote.lookup("weights/model.bin"))
             XCTAssertEqual(model, try lookup(source, root, path: "weights/model.bin"))
@@ -94,7 +94,7 @@ final class StreamTests: XCTestCase {
         // ahead would wait for the server, which waits for the client.
         let dest = MemoryStore()
         let (summary, sent, served) = connected(source, toServer: Scionic.requestsAheadBytes, toClient: 1) { peer in
-            try fetch(dest, root, from: peer)
+            try fetchFixed(dest, root, from: peer)
         }
         XCTAssertNil(served)
         _ = try summary.get()
@@ -134,14 +134,30 @@ final class StreamTests: XCTestCase {
         try result.get()
         XCTAssertEqual(answers, lengthPrefixed(record) + [0, 0, 0, 0] + lengthPrefixed([0x27, 1]) + [0, 0, 0, 0])
 
-        // A request that is malformed ends the serving, and so does one that is
-        // empty, one that is too long, and one that the stream ends inside.
+        // An unknown request tag within Scionic.maxRequestBytes is answered with
+        // Refusal.notSupported and leaves the connection open for further requests.
+        let unknownAndRecord = lengthPrefixed([0x3A, 1, 2])
+            + lengthPrefixed([UInt8](repeating: 0xFF, count: Scionic.maxRequestBytes))
+            + lengthPrefixed(Request.record(root).encode())
+        (result, answers) = served(unknownAndRecord)
+        try result.get()
+        XCTAssertEqual(
+            answers,
+            lengthPrefixed([0x27, 3]) + [0, 0, 0, 0]
+                + lengthPrefixed([0x27, 3]) + [0, 0, 0, 0]
+                + lengthPrefixed(record) + [0, 0, 0, 0]
+        )
+
+        // A known request that is malformed ends the serving, and so does one
+        // that is empty, one that is too long, and one that the stream ends inside.
         let tooLong = [UInt8](repeating: 0x33, count: Scionic.maxRequestBytes + 1)
+        let unknownTooLong = [UInt8](repeating: 0x3A, count: Scionic.maxRequestBytes + 1)
         let bad: [[UInt8]] = [
-            lengthPrefixed([0x3A, 1, 2]),
             lengthPrefixed([UInt8](repeating: 0x30, count: 32)),
+            lengthPrefixed([0x30, 0x1E, 0]),
             lengthPrefixed([]),
             lengthPrefixed(tooLong),
+            lengthPrefixed(unknownTooLong),
             Array(lengthPrefixed(Request.record(root).encode()).prefix(20)),
         ]
         for requests in bad {
@@ -149,8 +165,8 @@ final class StreamTests: XCTestCase {
             XCTAssertNotNil(failure(result), "\(requests.prefix(8))")
             XCTAssertTrue(answers.isEmpty)
         }
-        // What came before it is answered.
-        (result, answers) = served(lengthPrefixed(Request.record(root).encode()) + lengthPrefixed([0x3A]))
+        // What came before a fatal request is answered.
+        (result, answers) = served(lengthPrefixed(Request.record(root).encode()) + lengthPrefixed([0x30]))
         XCTAssertEqual(failure(result)?.caseName, "invalidData")
         XCTAssertEqual(answers, lengthPrefixed(record) + [0, 0, 0, 0])
     }
@@ -205,7 +221,7 @@ final class StreamTests: XCTestCase {
         for buffered in [false, true] {
             let dest = MemoryStore()
             let (fetched, _, served) = connected(source, toServer: 0, toClient: 0, buffered: buffered) { peer in
-                try fetch(dest, root, from: peer)
+                try fetchFixed(dest, root, from: peer)
             }
             XCTAssertNil(served, "buffered: \(buffered)")
             XCTAssertNoThrow(try fetched.get(), "buffered: \(buffered)")
@@ -219,7 +235,7 @@ final class StreamTests: XCTestCase {
         // nothing: no request may be sent ahead of an answer.
         let dest = MemoryStore()
         let (fetched, _, served) = connected(source, toServer: 0, toClient: 0, ahead: 0, serving: answerOneAtATime) { peer in
-            try fetch(dest, root, from: peer)
+            try fetchFixed(dest, root, from: peer)
         }
         XCTAssertNil(served)
         XCTAssertNoThrow(try fetched.get())
@@ -229,7 +245,7 @@ final class StreamTests: XCTestCase {
         func longestFlight(_ ahead: Int) throws -> Int {
             let dest = MemoryStore()
             let (fetched, sent, served) = connected(source, toServer: Scionic.requestsAheadBytes, toClient: 1, ahead: ahead) { peer in
-                try fetch(dest, root, from: peer)
+                try fetchFixed(dest, root, from: peer)
             }
             XCTAssertNil(served, "\(ahead) bytes ahead")
             _ = try fetched.get()
@@ -279,7 +295,7 @@ final class StreamTests: XCTestCase {
         let written = BytesSink(keepsBack: true)
         try exportBundle(source, root, to: written)
         let dest = MemoryStore()
-        try importBundle(dest, root, from: BytesSource(written.bytes))
+        try importBundleFixed(dest, root, from: BytesSource(written.bytes))
         XCTAssertEqual(try contents(dest), try contents(source))
         // And a writer that cannot be flushed is told.
         if case let .stream(_, failure)? = assertFails(try exportBundle(source, root, to: Unflushable()), "stream") {
@@ -291,15 +307,15 @@ final class StreamTests: XCTestCase {
         let (_, source, root) = try sampleTree("stream-sha3", hash: .sha3_512)
         let dest = MemoryStore()
         let (summary, _, served) = connected(source, toServer: Scionic.requestsAheadBytes, toClient: 17) { peer in
-            try fetch(dest, root, from: peer)
+            try fetchFixed(dest, root, from: peer)
         }
         XCTAssertNil(served)
-        XCTAssertEqual(try summary.get(), try verify(dest, root))
+        XCTAssertEqual(try summary.get(), try verifyFixed(dest, root))
         XCTAssertEqual(try contents(dest), try contents(source))
 
         let content = corpusBytes("model", 1_000)
         let (asked, _, servedRemote) = connected(source, toServer: Scionic.requestsAheadBytes, toClient: 17) { peer in
-            let remote = try Remote(peer: peer, root: root)
+            let remote = try openRemoteFixed(peer: peer, root: root)
             XCTAssertEqual(remote.record.alg, .sha3_512)
             let model = try XCTUnwrap(remote.lookup("weights/model.bin"))
             XCTAssertEqual(model.alg, .sha3_512)

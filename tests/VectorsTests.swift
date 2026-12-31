@@ -17,8 +17,9 @@ import Foundation
 import XCTest
 @testable import ScionicMerkleTree
 
-private let vectorsManifestSHA256 = "bf1c07939e5ec379cb47693258e9575115ce0ee91726466e1a18408c5bba875f"
+private let vectorsManifestSHA256 = "ac5760b7e4dc7f48f14709230684c1bc69d7b82b6905325b160e8016093bdbfb"
 private let fastcdcManifestSHA256 = "7624a7eb87315adc6920aac0cec2155ed7e28b3271396c6ad242312ee6b1abc5"
+private let fastcdc256kManifestSHA256 = "c86253aa89898f3a80d27c0fc20761f625c8c9256dc545b643ef7106402e295a"
 
 struct VectorsManifest: Decodable {
     let format: String
@@ -294,7 +295,8 @@ func sampleOf(_ manifest: VectorsManifest, _ name: String) throws -> BuiltVector
 }
 
 /// The frames of a stream, as they follow one another: each its length in four
-/// bytes, then its bytes.
+/// bytes, then its bytes. Stops at a zero-length sentinel (end-of-frames before
+/// a bundle's index).
 func framesOf(_ stream: ArraySlice<UInt8>) throws -> [[UInt8]] {
     var frames: [[UInt8]] = []
     var at = stream.startIndex
@@ -303,6 +305,9 @@ func framesOf(_ stream: ArraySlice<UInt8>) throws -> [[UInt8]] {
             throw TestFailure("a stream ends inside a length")
         }
         let length = stream[at..<(at + 4)].reduce(0) { $0 << 8 | Int($1) }
+        if length == 0 {
+            break
+        }
         guard stream.endIndex - at - 4 >= length else {
             throw TestFailure("a stream ends inside a frame")
         }
@@ -358,6 +363,19 @@ private func readFastCDCVectors() throws -> FastCDCManifest {
     return manifest
 }
 
+private func readFastCDC256kVectors() throws -> FastCDCManifest {
+    let manifest = try readManifest(
+        FastCDCManifest.self,
+        "fastcdc-256k-vectors/manifest.json",
+        sha256: fastcdc256kManifestSHA256,
+        shape: fastcdcShape
+    )
+    guard manifest.spec == "fastcdc-256k-v1", manifest.cases.count >= 11 else {
+        throw TestFailure("the 256k manifest is of another kind, or lists too few cases")
+    }
+    return manifest
+}
+
 /// The input of a case, made from what the manifest says about it.
 private func inputOf(_ chunkCase: FastCDCCase, _ cases: [FastCDCCase]) throws -> [UInt8] {
     switch chunkCase.kind {
@@ -391,7 +409,7 @@ private func inputOf(_ chunkCase: FastCDCCase, _ cases: [FastCDCCase]) throws ->
 final class VectorsTests: XCTestCase {
     func testEveryTreeOfTheSharedVectorsIsBuiltByteForByte() throws {
         let manifest = try readVectors()
-        XCTAssertGreaterThanOrEqual(manifest.trees.count, 11, "the manifest lists too few trees")
+        XCTAssertGreaterThanOrEqual(manifest.trees.count, 13, "the manifest lists too few trees")
         var algs = Set<HashAlg>()
         for described in manifest.trees {
             let alg = try algOf(described.hash)
@@ -439,16 +457,33 @@ final class VectorsTests: XCTestCase {
             XCTAssertEqual(chunks, described.chunkList, "\(name): the chunks are not the manifest's")
 
             // What is built passes the checks of a tree that is taken in.
-            _ = try verify(built.store, built.root, options: VerifyOptions(rechunk: true))
+            // Fixed-chunking test vectors opt in explicitly; fastcdc-v1 and
+            // fastcdc-256k-v1 trees pass with default options.
+            let isFixed = !record.chunking.isContentDefined
+            let verifyOpts = isFixed ? VerifyOptions(rechunk: true, allowFixedChunking: true) : VerifyOptions(rechunk: true)
+            _ = try verify(built.store, built.root, options: verifyOpts)
+
+            // The indexed bundle also opens directly in O(1) as a BundleStore
+            // and verifies without unpacking.
+            let bundleStore = try BundleStore(bytes: bundle.bytes)
+            XCTAssertEqual(bundleStore.root, built.root, name)
+            XCTAssertEqual(bundleStore.alg, alg, name)
+            _ = try verify(bundleStore, built.root, options: verifyOpts)
+
             // A file's bytes that come as a stream give the same tree.
             let streamed = try buildVector(described, fromStream: true)
             XCTAssertEqual(streamed.root, built.root, "\(name): built from streams, the tree is another one")
             XCTAssertTrue(try sameStores(streamed.store, built.store), name)
             // The bundle is taken in, and so is the tree from a holder of it.
             let imported = MemoryStore()
-            try importBundle(imported, built.root, from: BytesSource(bundle.bytes, awkward: true))
             let fetched = MemoryStore()
-            try fetch(fetched, built.root, from: Responder(built.store))
+            if isFixed {
+                try importBundle(imported, built.root, from: BytesSource(bundle.bytes, awkward: true), options: fixedIntake)
+                try fetch(fetched, built.root, from: Responder(built.store), options: fixedIntake)
+            } else {
+                try importBundle(imported, built.root, from: BytesSource(bundle.bytes, awkward: true))
+                try fetch(fetched, built.root, from: Responder(built.store))
+            }
             XCTAssertTrue(try sameStores(imported, built.store), "\(name): the imported tree is not the built one")
             XCTAssertTrue(try sameStores(fetched, built.store), "\(name): the fetched tree is not the built one")
             // Every file reads back as the bytes it was built from.
@@ -540,13 +575,19 @@ final class VectorsTests: XCTestCase {
 
     func testEveryRequestOfTheSharedVectorsIsAnsweredByteForByte() throws {
         let manifest = try readVectors()
-        XCTAssertGreaterThanOrEqual(manifest.answers.count, 16, "the manifest lists too few answers")
+        XCTAssertGreaterThanOrEqual(manifest.answers.count, 23, "the manifest lists too few answers")
         var kinds = Set<UInt8>()
+        var unknown = 0
         for asked in manifest.answers {
             let sample = try sampleOf(manifest, asked.tree)
             let request = try hexBytes(asked.request)
-            XCTAssertEqual(try Request(decoding: request).encode(), request, "\(asked.what): the request does not read back")
-            kinds.insert(request[0])
+            if let tag = request.first, (0x30...0x39).contains(tag) {
+                XCTAssertEqual(try Request(decoding: request).encode(), request, "\(asked.what): the request does not read back")
+                kinds.insert(tag)
+            } else {
+                XCTAssertThrowsError(try Request(decoding: request), "\(asked.what): an unknown request tag must fail decoding")
+                unknown += 1
+            }
             var frames: [String] = []
             try Responder(sample.store).answer(request) { frames.append(hexText(Array($0))) }
             XCTAssertEqual(frames, asked.frames, asked.what)
@@ -555,6 +596,7 @@ final class VectorsTests: XCTestCase {
             }
         }
         XCTAssertEqual(kinds.count, 10, "the manifest asks \(kinds.count) kinds of request, and there are 10")
+        XCTAssertGreaterThanOrEqual(unknown, 1, "the manifest must cover unknown request tags")
     }
 
     func testTheExchangeOfTheSharedVectorsIsTheSameOnAConnection() throws {
@@ -598,7 +640,7 @@ final class VectorsTests: XCTestCase {
 
     func testEverythingTheSharedVectorsSayMustBeRefusedIsRefused() throws {
         let manifest = try readVectors()
-        XCTAssertGreaterThanOrEqual(manifest.refused.count, 91, "the manifest lists too few inputs that must be refused")
+        XCTAssertGreaterThanOrEqual(manifest.refused.count, 110, "the manifest lists too few inputs that must be refused")
         var kinds: [String: Int] = [:]
         for forged in manifest.refused {
             kinds[forged.kind, default: 0] += 1
@@ -668,10 +710,9 @@ final class VectorsTests: XCTestCase {
         }
     }
 
-    func testEveryCaseOfTheChunkingVectorsIsChunkedWhereTheManifestSays() throws {
-        let manifest = try readFastCDCVectors()
+    private func verifyFastCDCManifest(_ manifest: FastCDCManifest, chunking: Chunking) throws {
         for chunkCase in manifest.cases {
-            let name = chunkCase.name
+            let name = "\(manifest.spec)/\(chunkCase.name)"
             let data = try inputOf(chunkCase, manifest.cases)
             XCTAssertEqual(data.count, chunkCase.length, "\(name): input length")
 
@@ -679,7 +720,7 @@ final class VectorsTests: XCTestCase {
             var end = 0
             var ends: [Int] = []
             var hashes: [String] = []
-            for chunk in Chunking.fastCDCv1.cut(data) {
+            for chunk in chunking.cut(data) {
                 end += chunk.count
                 ends.append(end)
                 hashes.append(Hash.sha256(chunk).hex)
@@ -690,7 +731,7 @@ final class VectorsTests: XCTestCase {
             // Cut by a builder, from memory and as a stream: the file's list
             // names the same chunks, in the same order, with the same lengths.
             let store = MemoryStore()
-            let builder = Builder(store: store, chunking: .fastCDCv1)
+            let builder = Builder(store: store, chunking: chunking)
             let file = try builder.file(bytes: data)
             XCTAssertEqual(try builder.file(from: BytesSource(data, awkward: true)), file, "\(name): as a stream")
             let list = try fileOf(store, file)
@@ -704,18 +745,14 @@ final class VectorsTests: XCTestCase {
                 chunkCase.boundaries,
                 "\(name): the lengths in the file's list"
             )
-            try list.checkChunking(.fastCDCv1)
+            try list.checkChunking(chunking)
             // And so the file has the hash that the manifest gives it.
             XCTAssertEqual(file.size, UInt64(data.count), "\(name): the file's size")
             XCTAssertEqual(file.hash.hex, chunkCase.fileHash, "\(name): the file's hash")
         }
     }
 
-    /// A case that edits another one must share with it exactly the chunks the
-    /// manifest says it shares. What the base has is worked out here by chunking
-    /// the base again, and not taken from the manifest.
-    func testAnEditOfTheChunkingVectorsChangesOnlyTheChunksAroundIt() throws {
-        let manifest = try readFastCDCVectors()
+    private func verifyFastCDCEdits(_ manifest: FastCDCManifest, chunking: Chunking) throws {
         var edits = 0
         for chunkCase in manifest.cases where chunkCase.kind == "edit" {
             edits += 1
@@ -723,12 +760,25 @@ final class VectorsTests: XCTestCase {
                 XCTFail("\(chunkCase.name) edits a case the manifest does not have")
                 continue
             }
-            let inBase = Set(Chunking.fastCDCv1.cut(try inputOf(base, manifest.cases)).map { Hash.sha256($0) })
-            let shared = Chunking.fastCDCv1.cut(try inputOf(chunkCase, manifest.cases)).map { inBase.contains(Hash.sha256($0)) }
-            XCTAssertEqual(shared, chunkCase.reused, "\(chunkCase.name): which chunks are shared with the base")
+            let inBase = Set(chunking.cut(try inputOf(base, manifest.cases)).map { Hash.sha256($0) })
+            let shared = chunking.cut(try inputOf(chunkCase, manifest.cases)).map { inBase.contains(Hash.sha256($0)) }
+            XCTAssertEqual(shared, chunkCase.reused, "\(manifest.spec)/\(chunkCase.name): which chunks are shared with the base")
             let new = shared.filter { !$0 }.count
-            XCTAssertTrue((1...4).contains(new), "\(chunkCase.name): \(new) new chunks")
+            XCTAssertTrue((1...4).contains(new), "\(manifest.spec)/\(chunkCase.name): \(new) new chunks")
         }
         XCTAssertGreaterThanOrEqual(edits, 4, "the manifest lists too few edits")
+    }
+
+    func testEveryCaseOfTheChunkingVectorsIsChunkedWhereTheManifestSays() throws {
+        try verifyFastCDCManifest(try readFastCDCVectors(), chunking: .fastCDCv1)
+        try verifyFastCDCManifest(try readFastCDC256kVectors(), chunking: .fastCDC256kV1)
+    }
+
+    /// A case that edits another one must share with it exactly the chunks the
+    /// manifest says it shares. What the base has is worked out here by chunking
+    /// the base again, and not taken from the manifest.
+    func testAnEditOfTheChunkingVectorsChangesOnlyTheChunksAroundIt() throws {
+        try verifyFastCDCEdits(try readFastCDCVectors(), chunking: .fastCDCv1)
+        try verifyFastCDCEdits(try readFastCDC256kVectors(), chunking: .fastCDC256kV1)
     }
 }

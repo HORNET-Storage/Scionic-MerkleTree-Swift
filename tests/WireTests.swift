@@ -114,6 +114,7 @@ final class WireTests: XCTestCase {
         XCTAssertEqual(try HaveMap(count: 500_000).encode().count, 8 + 62_500)
         XCTAssertEqual(try HaveMap(decoding: HaveMap(count: 0).encode()).count, 0)
         XCTAssertEqual(try HaveMap(decoding: HaveMap(count: 8).encode()).count, 8)
+        XCTAssertThrowsError(try HaveMap(count: Scionic.maxListItems + 1))
     }
 
     func testFramesAreToldApartByTheirFirstByte() throws {
@@ -123,15 +124,51 @@ final class WireTests: XCTestCase {
         XCTAssertEqual(try Frame(decoding: folderListFrame([])), .folderList([][...]))
         XCTAssertEqual(try Frame(decoding: refusedFrame(.notHeld)), .refused(.notHeld))
         XCTAssertEqual(try Frame(decoding: refusedFrame(.outOfRange)), .refused(.outOfRange))
+        XCTAssertEqual(try Frame(decoding: refusedFrame(.notSupported)), .refused(.notSupported))
         let map = try HaveMap(count: 3)
         XCTAssertEqual(try Frame(decoding: haveFrame(map)), .have(map))
         XCTAssertEqual(try Frame(decoding: [0x20, 0x12, 1]), .record([0x20, 0x12, 1][...]))
-        let bad: [[UInt8]] = [[], [0x25], [0x27], [0x27, 0], [0x27, 3], [0x27, 1, 1], [0x28], [0x1F]]
+        let bad: [[UInt8]] = [[], [0x25], [0x27], [0x27, 0], [0x27, 4], [0x27, 1, 1], [0x28], [0x1F]]
         for frame in bad {
             XCTAssertThrowsError(try Frame(decoding: frame), "\(frame)")
         }
         XCTAssertThrowsError(try Frame(decoding: chunkFrame([UInt8](repeating: 0, count: Scionic.maxChunkBytes + 1))))
         XCTAssertNoThrow(try Frame(decoding: chunkFrame([UInt8](repeating: 0, count: Scionic.maxChunkBytes))))
+    }
+
+    func testNonExhaustiveWireEnumsAcceptUnknownDefault() throws {
+        func code(of refusal: Refusal) -> UInt8 {
+            switch refusal {
+            case .notHeld: return 1
+            case .outOfRange: return 2
+            case .notSupported: return 3
+            @unknown default: return 0
+            }
+        }
+        XCTAssertEqual([Refusal.notHeld, .outOfRange, .notSupported].map(code), [1, 2, 3])
+
+        let frame = try Frame(decoding: refusedFrame(.notSupported))
+        let isNotSupported: Bool
+        switch frame {
+        case .record, .fileList, .folderList, .fileBranch, .folderBranch, .chunk, .have:
+            isNotSupported = false
+        case let .refused(why):
+            isNotSupported = why == .notSupported
+        @unknown default:
+            isNotSupported = false
+        }
+        XCTAssertTrue(isNotSupported)
+
+        let req = try Request(decoding: Request.record(Root(hash: Hash.sha256(bytes("x")))).encode())
+        let isRecord: Bool
+        switch req {
+        case .record: isRecord = true
+        case .folder, .folderBranch, .folderName, .file, .fileBranch, .fileBytes, .chunks, .chunk, .have:
+            isRecord = false
+        @unknown default:
+            isRecord = false
+        }
+        XCTAssertTrue(isRecord)
     }
 
     func testFramesGoThroughAStreamWholeOrNotAtAll() throws {

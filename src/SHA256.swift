@@ -43,8 +43,8 @@ func sha256(_ bytes: UnsafeRawBufferPointer) -> Hash {
             : UnsafeMutablePointer(mutating: bytes.baseAddress!.assumingMemoryBound(to: UInt8.self))
         return withUnsafeMutableBytes(of: &digest) { out -> NTSTATUS in
             let output = out.baseAddress!.assumingMemoryBound(to: UInt8.self)
-            if bytes.count <= Int(UInt32.max) {
-                return BCryptHash(sha256Provider, nil, 0, input, ULONG(bytes.count), output, 32)
+            if let count = ULONG(exactly: bytes.count) {
+                return BCryptHash(sha256Provider, nil, 0, input, count, output, 32)
             }
             // Longer than one call takes: in parts.
             var hash: BCRYPT_HASH_HANDLE? = nil

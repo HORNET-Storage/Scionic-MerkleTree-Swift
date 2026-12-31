@@ -247,6 +247,21 @@ public struct ListTree: Sendable {
         UInt64(leaves.count)
     }
 
+    var estimatedBytes: UInt64 {
+        let nodeStride = UInt64(MemoryLayout<Node>.stride)
+        var total = saturatingMultiplyU64(UInt64(leaves.count), nodeStride)
+        for level in levels {
+            total = saturatingAddU64(total, saturatingMultiplyU64(UInt64(level.count), nodeStride))
+        }
+        for name in names {
+            total = saturatingAddU64(
+                total,
+                saturatingAddU64(UInt64(MemoryLayout<[UInt8]>.stride), UInt64(name.count))
+            )
+        }
+        return total
+    }
+
     /// The node on top of the list.
     public func top() throws -> Node {
         if leaves.isEmpty {
