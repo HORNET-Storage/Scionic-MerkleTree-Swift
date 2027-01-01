@@ -681,7 +681,12 @@ final class FormatTests: XCTestCase {
 
         // Nor is an entry that was read from a tree with such a key written
         // into a new folder. Reading it loses nothing.
-        let carrying = [2] + u64be(0) + top.hash.bytes + u16be(1) + bytes("a") + raw
+        var carrying: [UInt8] = [2]
+        carrying += u64be(0)
+        carrying += top.hash.bytes
+        carrying += u16be(1)
+        carrying += bytes("a")
+        carrying += raw
         let list = try FolderList(decoding: carrying, alg: .sha256)
         XCTAssertEqual(list.encode(), carrying)
         XCTAssertThrowsError(try builder.folder(list.entries))

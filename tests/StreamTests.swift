@@ -141,12 +141,12 @@ final class StreamTests: XCTestCase {
             + lengthPrefixed(Request.record(root).encode())
         (result, answers) = served(unknownAndRecord)
         try result.get()
-        XCTAssertEqual(
-            answers,
-            lengthPrefixed([0x27, 3]) + [0, 0, 0, 0]
-                + lengthPrefixed([0x27, 3]) + [0, 0, 0, 0]
-                + lengthPrefixed(record) + [0, 0, 0, 0]
-        )
+        let notSupported: [UInt8] = lengthPrefixed([0x27, 3]) + [0, 0, 0, 0]
+        var expected = notSupported
+        expected += notSupported
+        expected += lengthPrefixed(record)
+        expected += [0, 0, 0, 0]
+        XCTAssertEqual(answers, expected)
 
         // A known request that is malformed ends the serving, and so does one
         // that is empty, one that is too long, and one that the stream ends inside.
