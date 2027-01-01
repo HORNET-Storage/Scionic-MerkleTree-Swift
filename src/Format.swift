@@ -108,7 +108,7 @@ func checkName(bytes name: [UInt8]) throws {
     } else {
         return
     }
-    throw ScionicError.invalidName(name: String(String(decoding: name, as: UTF8.self).prefix(80)), reason: reason)
+    throw ScionicError.invalidName(name: String(String(decoding: name, as: UTF8.self).unicodeScalars.prefix(80)), reason: reason)
 }
 
 /// A small set of named values, kept beside a name in a folder or in a tree's

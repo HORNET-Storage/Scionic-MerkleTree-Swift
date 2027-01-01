@@ -147,7 +147,7 @@ final class FastCDCTests: XCTestCase {
         XCTAssertTrue(strict > 0 && loose > 0, "cuts under both masks")
     }
 
-    func testChunksFoundOnThreadsAreTheChunksOfOneThread() {
+    func testChunksFoundOnThreadsAreTheChunksOfOneThread() throws {
         let corpus = corpusBytes("scionic-fastcdc-v1:test:threads", 12 << 20)
         let zeros = [UInt8](repeating: 0, count: 3 * FastCDC.maxSize + 5)
         let lengths = [
@@ -170,7 +170,7 @@ final class FastCDCTests: XCTestCase {
                 }
             }
         }
-        let matches = corpus.withUnsafeBytes { matchesOnThreads($0, 1) }
+        let matches = try XCTUnwrap(corpus.withUnsafeBytes { matchesOnThreads($0, 1) })
         XCTAssertTrue(matches.contains { $0.strict })
         XCTAssertTrue(matches.contains { !$0.strict })
         for threads in [2, 7, 24] {
@@ -178,7 +178,7 @@ final class FastCDCTests: XCTestCase {
         }
     }
 
-    func testAChunkIsJudgedByItsOwnHashWhereThatHoldsFewerThan64Bytes() {
+    func testAChunkIsJudgedByItsOwnHashWhereThatHoldsFewerThan64Bytes() throws {
         var data = corpusBytes("scionic-fastcdc-v1:test:short-hash", 6 << 20)
         // Three bytes whose hash matches the strict mask, as the first three that
         // a chunk hashes: they end the first chunk.
@@ -196,7 +196,7 @@ final class FastCDCTests: XCTestCase {
         let expected = plainLengths(data)
         XCTAssertEqual(expected[0], second)
         XCTAssertGreaterThan(expected[1], FastCDC.minSize + 11)
-        let matches = data.withUnsafeBytes { matchesOnThreads($0, 2) }
+        let matches = try XCTUnwrap(data.withUnsafeBytes { matchesOnThreads($0, 2) })
         XCTAssertTrue(matches.contains(Match(at: last, strict: true)))
         for threads in [1, 2, 4] {
             XCTAssertEqual(onThreads(data[...], ended: true, threads), expected, "\(threads) threads")
@@ -317,5 +317,53 @@ final class FastCDCTests: XCTestCase {
             XCTAssertEqual(Chunking.fastCDC256kV1.cut(data).map { Array($0) }, [data])
         }
         XCTAssertTrue(Chunking.fastCDC256kV1.cut([]).isEmpty)
+    }
+
+    func testDenseMatchesGiveUpParallelScanAndMatchSingleThreadIdentically() {
+        // A 64-byte window whose gear rolling hash matches the strict mask of
+        // both fastcdc-v1 and fastcdc-256k-v1 (and therefore every loose mask).
+        // Repeating it produces a match every 64 bytes — far exceeding
+        // mostMatches(stretch) = stretch / 4096 + 1024.
+        let window = (0..<61).map { UInt8(truncatingIfNeeded: 37 + 11 * $0) } + [6, 89, 219]
+        let hash = window.reduce(UInt64(0)) { ($0 &<< 1) &+ fastCDCGear[Int($1)] }
+        XCTAssertEqual(hash & FastCDC.strictMask, 0)
+        XCTAssertEqual(hash & FastCDC.strictMask256k, 0)
+
+        // 4 MiB of repeated 64-byte matching windows -> ~65,536 matches.
+        let repeats = (4 << 20) / window.count
+        var dense: [UInt8] = []
+        dense.reserveCapacity(repeats * window.count)
+        for _ in 0..<repeats {
+            dense.append(contentsOf: window)
+        }
+
+        for profile in [FastCDCProfile.v1, FastCDCProfile.v256k] {
+            for threads in [1, 2, 4] {
+                XCTAssertNil(
+                    dense.withUnsafeBytes { matchesOnThreads($0, threads, profile: profile) },
+                    "dense matches must trigger fallback for \(threads) threads"
+                )
+            }
+            for ended in [true, false] {
+                let single = dense.withUnsafeBytes { fastCDCLengths($0, ended: ended, threads: 1, profile: profile) }
+                if ended {
+                    let plain = dense.withUnsafeBytes { raw -> [Int] in
+                        var out: [Int] = []
+                        var offset = 0
+                        while offset < raw.count {
+                            let len = fastCDCBoundaryPlain(UnsafeRawBufferPointer(rebasing: raw[offset...]), profile: profile)
+                            out.append(len)
+                            offset += len
+                        }
+                        return out
+                    }
+                    XCTAssertEqual(single, plain)
+                }
+                for threads in [2, 4, 8] {
+                    let parallel = dense.withUnsafeBytes { fastCDCLengths($0, ended: ended, threads: threads, profile: profile) }
+                    XCTAssertEqual(parallel, single, "ended=\(ended), threads=\(threads)")
+                }
+            }
+        }
     }
 }

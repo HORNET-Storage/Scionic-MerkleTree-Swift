@@ -240,4 +240,126 @@ final class DiffTests: XCTestCase {
         // Byte cap triggers before RAM can explode, even when count limit is 1_000_000.
         assertFails(try diff(store, old: oldRoot, new: newRoot), "limitExceeded")
     }
+
+    func testDiffCursorDFSPreservesPathsAndEvictsFullPairCache() throws {
+        // Counting store tracks how many times each folderList is loaded.
+        final class CountingStore: Store, @unchecked Sendable {
+            let inner = MemoryStore()
+            let folderGets = Shared<[Hash: Int]>([:])
+
+            func put(_ kind: Stored, _ hash: Hash, _ bytes: UnsafeRawBufferPointer) throws {
+                try inner.put(kind, hash, bytes)
+            }
+
+            func get(_ kind: Stored, _ hash: Hash) throws -> [UInt8]? {
+                if kind == .folderList {
+                    folderGets.with { $0[hash, default: 0] += 1 }
+                }
+                return try inner.get(kind, hash)
+            }
+
+            func size(_ kind: Stored, _ hash: Hash) throws -> UInt64? {
+                try inner.size(kind, hash)
+            }
+
+            func remove(_ kind: Stored, _ hash: Hash) throws {
+                try inner.remove(kind, hash)
+            }
+        }
+
+        let store = CountingStore()
+        let builder = Builder(store: store, chunking: smallChunks())
+
+        // Build two distinct changed leaf pairs:
+        // - (oldA, newA) fills the small test pair cache first.
+        // - (oldB, newB) appears 6 times afterwards; once the cache clears on
+        //   overflow, (oldB, newB) must be cached and loaded only once instead
+        //   of 6 times.
+        let fa1 = try builder.file(bytes: bytes("a-old"))
+        let fa2 = try builder.file(bytes: bytes("a-new"))
+        let fb1 = try builder.file(bytes: bytes("b-old"))
+        let fb2 = try builder.file(bytes: bytes("b-new"))
+
+        let oldA = try builder.folder([Entry(name: "x.txt", target: fa1)])
+        let newA = try builder.folder([Entry(name: "x.txt", target: fa2)])
+        let oldB = try builder.folder([Entry(name: "y.txt", target: fb1)])
+        let newB = try builder.folder([Entry(name: "y.txt", target: fb2)])
+
+        let oldMid = try builder.folder([
+            Entry(name: "first", target: oldA),
+            Entry(name: "rep1", target: oldB),
+            Entry(name: "rep2", target: oldB),
+            Entry(name: "rep3", target: oldB),
+        ])
+        let newMid = try builder.folder([
+            Entry(name: "first", target: newA),
+            Entry(name: "rep1", target: newB),
+            Entry(name: "rep2", target: newB),
+            Entry(name: "rep3", target: newB),
+        ])
+
+        let oldTop = try builder.folder([
+            Entry(name: "alpha", target: oldMid),
+            Entry(name: "beta", target: oldB),
+            Entry(name: "gamma", target: oldB),
+            Entry(name: "omega", target: oldA),
+        ])
+        let newTop = try builder.folder([
+            Entry(name: "alpha", target: newMid),
+            Entry(name: "beta", target: newB),
+            Entry(name: "gamma", target: newB),
+            Entry(name: "omega", target: newA),
+        ])
+
+        let oldRoot = try builder.finish(top: oldTop)
+        let newRoot = try builder.finish(top: newTop)
+
+        // Reset counters after build/measure.
+        store.folderGets.with { $0.removeAll() }
+
+        // A cache limit of 200 bytes fits one leaf pair (128 bytes) and overflows
+        // on the second (256 > 200), forcing clear-on-overflow so (oldA, newA) is
+        // evicted and (oldB, newB) is cached for all subsequent visits.
+        let changes = try findChanges(store, oldRoot, newRoot, Scionic.defaultMaxChanges, pairCacheLimit: 200)
+        XCTAssertEqual(changes.map(\.path), [
+            "alpha/first/x.txt",
+            "alpha/rep1/y.txt",
+            "alpha/rep2/y.txt",
+            "alpha/rep3/y.txt",
+            "beta/y.txt",
+            "gamma/y.txt",
+            "omega/x.txt",
+        ])
+
+        // (oldB, newB) appeared 5 times in a row (alpha/rep1..3, beta, gamma);
+        // with clear-on-overflow eviction it was cached after its first appearance
+        // and read once, while (oldA, newA) was evicted and re-read at omega.
+        let bReads = store.folderGets.with { $0[oldB.hash] ?? 0 }
+        let aReads = store.folderGets.with { $0[oldA.hash] ?? 0 }
+        XCTAssertEqual(bReads, 1, "repeated pair after cache eviction must be cached, not re-read on every visit")
+        XCTAssertEqual(aReads, 2, "earlier pair must have been evicted when cache overflowed")
+
+        // Verify cursor DFS matches full-cache diff identically.
+        let fullChanges = try diff(store, old: oldRoot, new: newRoot)
+        XCTAssertEqual(changes, fullChanges)
+
+        // Put a 129-deep chain directly into the store to verify diff's depth guard.
+        var curOld = try builder.folder([Entry(name: "leaf", target: fa1)])
+        var curNew = try builder.folder([Entry(name: "leaf", target: fa2)])
+        for _ in 1...Scionic.maxFolderDepth {
+            let lo = try FolderList(alg: .sha256, entries: [Entry(name: "d", target: curOld)])
+            let ln = try FolderList(alg: .sha256, entries: [Entry(name: "d", target: curNew)])
+            try store.put(.folderList, lo.hash, lo.encode())
+            try store.put(.folderList, ln.hash, ln.encode())
+            curOld = lo.target
+            curNew = ln.target
+        }
+        let deepRecOld = try Record(top: curOld, totals: Totals(), chunking: smallChunks()).encode()
+        let deepRecNew = try Record(top: curNew, totals: Totals(), chunking: smallChunks()).encode()
+        let deepRootOld = Root.of(alg: .sha256, record: deepRecOld)
+        let deepRootNew = Root.of(alg: .sha256, record: deepRecNew)
+        try store.put(.record, deepRootOld.hash, deepRecOld)
+        try store.put(.record, deepRootNew.hash, deepRecNew)
+        assertFails(try diff(store, old: deepRootOld, new: deepRootNew), "tooDeep")
+    }
 }

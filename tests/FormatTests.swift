@@ -678,6 +678,13 @@ final class FormatTests: XCTestCase {
         XCTAssertThrowsError(try Entry(nameBytes: bytes("child"), target: top, extra: decoded))
         XCTAssertThrowsError(try Record(top: top, totals: Totals(), chunking: .fastCDCv1, extra: decoded))
         XCTAssertThrowsError(try builder.finish(top: top, extra: decoded))
+
+        // Nor is an entry that was read from a tree with such a key written
+        // into a new folder. Reading it loses nothing.
+        let carrying = [2] + u64be(0) + top.hash.bytes + u16be(1) + bytes("a") + raw
+        let list = try FolderList(decoding: carrying, alg: .sha256)
+        XCTAssertEqual(list.encode(), carrying)
+        XCTAssertThrowsError(try builder.folder(list.entries))
     }
 
     func testChunkingProfilesAndFixedSizeMatchSpecification() throws {

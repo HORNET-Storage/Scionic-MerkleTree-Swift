@@ -102,6 +102,35 @@ final class DiskTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: scratch.path).count, 2)
     }
 
+    func testPathsWithInteriorZeroByteAreRejected() throws {
+        let scratch = try TempDir("disk-zero-path")
+        let existingFile = scratch.join("real-file")
+        let existingDir = scratch.join("real-dir")
+        try writeFile(existingFile, bytes("secret"))
+        try FileManager.default.createDirectory(atPath: existingDir, withIntermediateDirectories: false)
+
+        let badFile = existingFile + "\0ignored"
+        let badDir = existingDir + "\0ignored"
+        let badNew = scratch.join("new-thing") + "\0ignored"
+
+        XCTAssertFalse(existsAt(badFile))
+        XCTAssertFalse(existsAt(badDir))
+        XCTAssertFalse(existsAt(badNew))
+        XCTAssertThrowsError(try openFileAt(badFile))
+        XCTAssertThrowsError(try createFileAt(badNew))
+        XCTAssertThrowsError(try isFolderAt(badDir))
+        XCTAssertThrowsError(try isFolderAt(badFile))
+        XCTAssertThrowsError(try Held.open(badDir))
+        XCTAssertThrowsError(try Held.create(badNew))
+        #if os(Windows)
+        XCTAssertThrowsError(try exactPath(badFile))
+        #endif
+        assertFails(try build(MemoryStore(), path: badFile, options: smallOptions()), "io")
+        assertFails(try build(MemoryStore(), path: badDir, options: smallOptions()), "io")
+        // Nothing was created at the truncated prefix before the zero byte.
+        XCTAssertFalse(existsAt(scratch.join("new-thing")))
+    }
+
     #if !os(Windows)
     func testALinkIsRefusedWhereverItStands() throws {
         let scratch = try TempDir("disk-links")

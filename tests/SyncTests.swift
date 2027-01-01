@@ -614,6 +614,45 @@ final class SyncTests: XCTestCase {
             "sizeMismatch"
         )
         XCTAssertEqual(try soundStore.get(.chunk, soundHash), soundBytes)
+        XCTAssertFalse(try soundStore.has(.fileList, lyingList.hash))
+    }
+
+    func testFetchFileDoesNotPersistRejectedFileList() throws {
+        let fixed = try Chunking.fixed(16)
+        let chunkA = bytes("0123456789abcdef")
+        let hashA = Hash.sha256(chunkA)
+
+        // 1. A FileList naming the same chunk twice with different lengths must
+        //    fail with sizeMismatch and must not be persisted in the store.
+        let dupList = try FileList(
+            alg: .sha256,
+            items: [ChunkRef(hash: hashA, length: 16), ChunkRef(hash: hashA, length: 8)]
+        )
+        let dupBytes = dupList.encode()
+        let dupPeer = ScriptedPeer { _ in [fileListFrame(dupBytes)] }
+        let dupStore = MemoryStore()
+        assertFails(
+            try fetchFile(dupStore, dupList.target, chunking: fixed, from: dupPeer, options: fixedIntake),
+            "sizeMismatch"
+        )
+        XCTAssertFalse(try dupStore.has(.fileList, dupList.hash))
+
+        // 2. If the store held a corrupt FileList and the replacement fetched
+        //    from the peer fails Step 2, the corrupt list is removed and the
+        //    rejected replacement is not persisted.
+        let corruptStore = MemoryStore()
+        try corruptStore.put(.fileList, dupList.hash, bytes("corrupt-bytes"))
+        var peerCalls = 0
+        let countingPeer = ScriptedPeer { _ in
+            peerCalls += 1
+            return [fileListFrame(dupBytes)]
+        }
+        assertFails(
+            try fetchFile(corruptStore, dupList.target, chunking: fixed, from: countingPeer, options: fixedIntake),
+            "sizeMismatch"
+        )
+        XCTAssertEqual(peerCalls, 1)
+        XCTAssertFalse(try corruptStore.has(.fileList, dupList.hash))
     }
 
     func testStreamingImportRejectsLyingBundleIndexAndExportFlushes() throws {
@@ -879,5 +918,163 @@ final class SyncTests: XCTestCase {
         XCTAssertNil(try bs.get(.record, hiMissing))
         let loMissing = try Hash(.sha256, bytes: [UInt8](repeating: 0x00, count: 32))
         XCTAssertNil(try bs.get(.chunk, loMissing))
+    }
+
+    func testBundleStoreAndIntakeDrainRejectOversizedListsAgainstRecordBudget() throws {
+        // Direct boundary checks on maxFrameLen / validateFrameBounds.
+        XCTAssertEqual(maxFrameLen(.sha256, FrameTag.fileList, listBytes: 64), 65)
+        XCTAssertEqual(maxFrameLen(.sha256, FrameTag.folderList, listBytes: 64), 65)
+        XCTAssertEqual(maxFrameLen(.sha256, FrameTag.folderList, listBytes: UInt64.max), UInt64.max)
+        XCTAssertNoThrow(
+            try validateFrameBounds(
+                alg: .sha256, framesEnd: 1000, listBytes: 64,
+                tag: FrameTag.folderList, frameOffset: 8, frameLen: 65
+            )
+        )
+        assertFails(
+            try validateFrameBounds(
+                alg: .sha256, framesEnd: 1000, listBytes: 64,
+                tag: FrameTag.folderList, frameOffset: 8, frameLen: 66
+            ),
+            "invalidData"
+        )
+
+        // 1. BundleStore refuses an indexed list frame longer than record.totals.listBytes + 1.
+        let mem = MemoryStore()
+        let builder = Builder(store: mem, chunking: .fastCDCv1)
+        let emptyFile = try builder.file(bytes: [])
+        let topFolder = try builder.folder([Entry(name: "a", target: emptyFile)])
+        let root = try builder.finish(top: topFolder)
+        let rec = try recordOf(mem, root)
+        let recBytes = try XCTUnwrap(mem.get(.record, root.hash))
+        let budget = rec.totals.listBytes
+        XCTAssertGreaterThan(budget, 0)
+
+        var raw: [UInt8] = []
+        raw.append(contentsOf: Scionic.bundleMagic)
+        let recOff = UInt64(raw.count)
+        let recLen = UInt32(recBytes.count)
+        raw.append(contentsOf: u32be(recLen))
+        raw.append(contentsOf: recBytes)
+
+        // Emit an oversized folderList frame (payload = budget + 10 bytes -> frameLen = budget + 11 > budget + 1).
+        let bigOff = UInt64(raw.count)
+        let bigPayload = [UInt8](repeating: 0, count: Int(budget) + 10)
+        let bigFrameLen = UInt32(1 + bigPayload.count)
+        raw.append(contentsOf: u32be(bigFrameLen))
+        raw.append(FrameTag.folderList)
+        raw.append(contentsOf: bigPayload)
+
+        raw.append(contentsOf: u32be(0))
+        let entryCount: UInt64 = 2
+        raw.append(contentsOf: u64be(entryCount))
+        let indexOffset = UInt64(raw.count)
+        // Entry 0: record
+        raw.append(FrameTag.record)
+        raw.append(contentsOf: root.hash.bytes)
+        raw.append(contentsOf: u64be(recOff))
+        raw.append(contentsOf: u32be(recLen))
+        // Entry 1: oversized folderList under topFolder.hash
+        raw.append(FrameTag.folderList)
+        raw.append(contentsOf: topFolder.hash.bytes)
+        raw.append(contentsOf: u64be(bigOff))
+        raw.append(contentsOf: u32be(bigFrameLen))
+        // Trailer
+        raw.append(HashAlg.sha256.code)
+        raw.append(contentsOf: [0, 0, 0])
+        raw.append(contentsOf: u64be(entryCount))
+        raw.append(contentsOf: u64be(indexOffset))
+        raw.append(contentsOf: Scionic.bundleIndexMagic)
+
+        let bs = try BundleStore(bytes: raw)
+        defer { bs.close() }
+        assertFails(try bs.size(.folderList, topFolder.hash), "invalidData")
+        assertFails(try bs.get(.folderList, topFolder.hash), "invalidData")
+        assertFails(try verify(bs, root), "invalidData")
+
+        // 2. Intake.drain() checks store.size before store.get and refuses an
+        //    oversized stored folderList or fileList with totalsMismatch without
+        //    reading/allocating or deleting it.
+        final class OversizedListStore: Store, @unchecked Sendable {
+            let inner: MemoryStore
+            let targetKind: Stored
+            let targetHash: Hash
+            let reportedSize: UInt64
+            let state = Shared((getCalled: false, removeCalled: false))
+
+            init(inner: MemoryStore, targetKind: Stored, targetHash: Hash, reportedSize: UInt64) {
+                self.inner = inner
+                self.targetKind = targetKind
+                self.targetHash = targetHash
+                self.reportedSize = reportedSize
+            }
+
+            func put(_ kind: Stored, _ hash: Hash, _ bytes: UnsafeRawBufferPointer) throws {
+                try inner.put(kind, hash, bytes)
+            }
+
+            func get(_ kind: Stored, _ hash: Hash) throws -> [UInt8]? {
+                if kind == targetKind && hash == targetHash {
+                    state.with { $0.getCalled = true }
+                    XCTFail("store.get must not be called for an oversized list")
+                    return nil
+                }
+                return try inner.get(kind, hash)
+            }
+
+            func size(_ kind: Stored, _ hash: Hash) throws -> UInt64? {
+                if kind == targetKind && hash == targetHash {
+                    return reportedSize
+                }
+                return try inner.size(kind, hash)
+            }
+
+            func remove(_ kind: Stored, _ hash: Hash) throws {
+                if kind == targetKind && hash == targetHash {
+                    state.with { $0.removeCalled = true }
+                    XCTFail("store.remove must not be called for an oversized list")
+                }
+                try inner.remove(kind, hash)
+            }
+        }
+
+        // Test both folderList and fileList oversizing in Intake.drain().
+        let folderWrapper = OversizedListStore(
+            inner: mem,
+            targetKind: .folderList,
+            targetHash: topFolder.hash,
+            reportedSize: budget + 1
+        )
+        let folderErr = assertFails(
+            try verify(folderWrapper, root, options: VerifyOptions(discardDamaged: true)),
+            "totalsMismatch"
+        )
+        if case let .totalsMismatch(field, recorded, counted)? = folderErr {
+            XCTAssertEqual(field, "list bytes")
+            XCTAssertEqual(recorded, budget)
+            XCTAssertEqual(counted, budget + 1)
+        }
+        let folderState = folderWrapper.state.with { $0 }
+        XCTAssertFalse(folderState.getCalled)
+        XCTAssertFalse(folderState.removeCalled)
+
+        let fileWrapper = OversizedListStore(
+            inner: mem,
+            targetKind: .fileList,
+            targetHash: emptyFile.hash,
+            reportedSize: 1 << 40
+        )
+        let fileErr = assertFails(
+            try Intake(store: fileWrapper, root: root),
+            "totalsMismatch"
+        )
+        if case let .totalsMismatch(field, recorded, counted)? = fileErr {
+            XCTAssertEqual(field, "list bytes")
+            XCTAssertEqual(recorded, budget)
+            XCTAssertEqual(counted, budget + (1 << 40))
+        }
+        let fileState = fileWrapper.state.with { $0 }
+        XCTAssertFalse(fileState.getCalled)
+        XCTAssertFalse(fileState.removeCalled)
     }
 }

@@ -52,10 +52,14 @@ func minFrameLen(_ alg: HashAlg, _ kindTag: UInt8) -> Int? {
     }
 }
 
-func maxFrameLen(_ alg: HashAlg, _ kindTag: UInt8) -> Int? {
+/// The most bytes that a frame can have. No list of a tree is longer than its
+/// record says that all of its lists are together, so a longer one is refused
+/// before its bytes are read.
+func maxFrameLen(_ alg: HashAlg, _ kindTag: UInt8, listBytes: UInt64) -> UInt64? {
     switch kindTag {
-    case FrameTag.record: return alg.maxRecordBytes
-    case FrameTag.chunk: return Scionic.maxChunkBytes + 1
+    case FrameTag.record: return UInt64(alg.maxRecordBytes)
+    case FrameTag.chunk: return UInt64(Scionic.maxChunkBytes + 1)
+    case FrameTag.fileList, FrameTag.folderList: return listBytes == .max ? .max : listBytes + 1
     default: return nil
     }
 }
@@ -63,6 +67,7 @@ func maxFrameLen(_ alg: HashAlg, _ kindTag: UInt8) -> Int? {
 func validateFrameBounds(
     alg: HashAlg,
     framesEnd: UInt64,
+    listBytes: UInt64,
     tag: UInt8,
     frameOffset: UInt64,
     frameLen: UInt32
@@ -73,7 +78,7 @@ func validateFrameBounds(
     guard let len = Int(exactly: frameLen), len >= minLen else {
         throw invalid("a bundle index entry has an invalid frame length")
     }
-    if let maxLen = maxFrameLen(alg, tag), len > maxLen {
+    if let maxLen = maxFrameLen(alg, tag, listBytes: listBytes), UInt64(frameLen) > maxLen {
         throw invalid("a bundle index entry exceeds the maximum frame length")
     }
     guard frameOffset >= UInt64(Scionic.bundleMagic.count) else {
@@ -408,6 +413,7 @@ public final class BundleStore: Store, @unchecked Sendable {
 
     private let recordFrameLen: UInt32
     private let framesEnd: UInt64
+    private let listBytes: UInt64
     private let indexOffset: UInt64
     private let entriesPerBlock: UInt64
 
@@ -565,6 +571,7 @@ public final class BundleStore: Store, @unchecked Sendable {
         self.entryCount = entryCount
         self.recordFrameLen = len0
         self.framesEnd = framesEnd
+        self.listBytes = record.totals.listBytes
         self.indexOffset = indexOffset
         self.entriesPerBlock = UInt64(max(1, indexBlockBytes / width))
     }
@@ -681,7 +688,7 @@ public final class BundleStore: Store, @unchecked Sendable {
                 return .before(blkStart)
             }
             if fCmp == 0 {
-                try validateFrameBounds(alg: alg, framesEnd: framesEnd, tag: fTag, frameOffset: fOff, frameLen: fLen)
+                try validateFrameBounds(alg: alg, framesEnd: framesEnd, listBytes: listBytes, tag: fTag, frameOffset: fOff, frameLen: fLen)
                 return .found(offset: fOff, frameLen: fLen)
             }
             if count == 1 {
@@ -702,7 +709,7 @@ public final class BundleStore: Store, @unchecked Sendable {
                 return .after(blkEnd)
             }
             if lCmp == 0 {
-                try validateFrameBounds(alg: alg, framesEnd: framesEnd, tag: lTag, frameOffset: lOff, frameLen: lLen)
+                try validateFrameBounds(alg: alg, framesEnd: framesEnd, listBytes: listBytes, tag: lTag, frameOffset: lOff, frameLen: lLen)
                 return .found(offset: lOff, frameLen: lLen)
             }
 
@@ -726,7 +733,7 @@ public final class BundleStore: Store, @unchecked Sendable {
                 } else if cmp > 0 {
                     hi = mid
                 } else {
-                    try validateFrameBounds(alg: alg, framesEnd: framesEnd, tag: eTag, frameOffset: eOff, frameLen: eLen)
+                    try validateFrameBounds(alg: alg, framesEnd: framesEnd, listBytes: listBytes, tag: eTag, frameOffset: eOff, frameLen: eLen)
                     return .found(offset: eOff, frameLen: eLen)
                 }
             }

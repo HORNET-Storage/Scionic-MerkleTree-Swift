@@ -198,6 +198,43 @@ final class HashTests: XCTestCase {
         XCTAssertTrue(msg.contains("\\u{0}"), msg)
         XCTAssertTrue(msg.contains("\\u{1b}"), msg)
         XCTAssertTrue(msg.contains("\\u{7f}"), msg)
+
+        // Truncation counts Unicode scalars (not extended grapheme clusters), so a
+        // single character with hundreds of combining marks stays strictly bounded.
+        let combiningBomb = "a" + String(repeating: "\u{0301}", count: 500)
+        XCTAssertEqual(combiningBomb.count, 1)
+        if case let .invalidRoot(stored)? = assertFails(try Root(text: combiningBomb), "invalidRoot") {
+            XCTAssertEqual(stored.unicodeScalars.count, 120)
+        }
+        XCTAssertEqual(quoted(combiningBomb).unicodeScalars.count, 122)
+        if case let .invalidName(storedName, _)? = assertFails(try checkName(combiningBomb), "invalidName") {
+            XCTAssertEqual(storedName.unicodeScalars.count, 80)
+        }
+        #if os(Windows)
+        do {
+            let temp = try TempDir("unwritable-scalars")
+            let unwritableBomb = "a:" + String(repeating: "\u{0301}", count: 120)
+            let store = MemoryStore()
+            let builder = Builder(store: store, chunking: smallChunks())
+            let f = try builder.file(bytes: bytes("x"))
+            let top = try builder.folder([Entry(name: unwritableBomb, target: f)])
+            let r = try builder.finish(top: top)
+            if case let .unwritableName(storedUnwritable, _)? = assertFails(try writeToDisk(store, r, to: temp.join("out")), "unwritableName") {
+                XCTAssertEqual(storedUnwritable.unicodeScalars.count, 80)
+            }
+        }
+        #endif
+
+        // C1 controls, bidi formatting/override controls, and Unicode line/paragraph
+        // separators are escaped in quoted(_:), while printable Unicode stays intact.
+        let tricky = "ok\u{0080}\u{0085}\u{009B}\u{009F}\u{200B}\u{2028}\u{2029}\u{202E}\u{2066}café"
+        let escaped = quoted(tricky)
+        for forbidden: Unicode.Scalar in ["\u{0080}", "\u{0085}", "\u{009B}", "\u{009F}", "\u{200B}", "\u{2028}", "\u{2029}", "\u{202E}", "\u{2066}"] {
+            XCTAssertFalse(escaped.unicodeScalars.contains(forbidden), "raw U+\(String(forbidden.value, radix: 16)) in \(escaped)")
+        }
+        for needle in ["\\u{80}", "\\u{85}", "\\u{9b}", "\\u{9f}", "\\u{200b}", "\\u{2028}", "\\u{2029}", "\\u{202e}", "\\u{2066}", "café"] {
+            XCTAssertTrue(escaped.contains(needle), "missing \(needle) in \(escaped)")
+        }
     }
 
     func testOnlyTheOneSpellingOfASupportedRootIsRead() {

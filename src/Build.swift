@@ -291,8 +291,12 @@ public final class Builder {
     }
 
     /// Keeps the folder with these entries, and says what it is. The entries
-    /// may come in any order. Two entries with one name are an error.
+    /// may come in any order. Two entries with one name are an error, and so
+    /// is an entry that carries a reserved `scionic.*` name.
     public func folder(_ entries: [Entry]) throws -> Target {
+        for entry in entries {
+            try entry.extra.checkNoReserved()
+        }
         let list = try FolderList(alg: hash, entries: entries.sorted { bytesLess($0.nameBytes, $1.nameBytes) })
         if try !store.has(.folderList, list.hash) {
             try store.put(.folderList, list.hash, list.encode())

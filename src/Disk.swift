@@ -437,6 +437,7 @@ private func wide(_ path: String) -> [UInt16] {
 /// the caller means by it. The names that are added to it afterwards are the
 /// ones that a folder listed, and are taken as they are.
 func exactPath(_ path: String) throws -> [UInt16] {
+    try requireNoZero(path)
     let given = wide(path)
     let length = GetFullPathNameW(given, 0, nil, nil)
     if length == 0 {
@@ -858,6 +859,7 @@ final class Held: @unchecked Sendable {
     /// Holds the folder at `path`, as the caller names it: a link on the way to
     /// it, or at its end, is the caller's.
     static func open(_ path: String) throws -> Held {
+        try requireNoZero(path)
         let fd = openIn(AT_FDCWD, Array(path.utf8), O_RDONLY | O_DIRECTORY | O_CLOEXEC)
         if fd < 0 {
             throw systemFailure(errno)
@@ -868,6 +870,7 @@ final class Held: @unchecked Sendable {
     /// Makes a new folder at `path`, and holds it. Anything that is there
     /// already is an error.
     static func create(_ path: String) throws -> Held {
+        try requireNoZero(path)
         let name = Array(path.utf8)
         if withName(name, { mkdirat(AT_FDCWD, $0, 0o777) }) != 0 {
             throw systemFailure(errno)
@@ -1018,6 +1021,14 @@ func asFailure(_ error: any Error) -> any Error {
     }
 }
 
+/// The system takes a path up to its first zero byte, and would reach something
+/// else than the caller named.
+private func requireNoZero(_ path: String) throws {
+    if path.utf8.contains(0) {
+        throw SystemFailure(kind: .other, code: 0, message: "the path holds a zero byte")
+    }
+}
+
 /// Opens the file at `path` as the caller names it, to read.
 func openFileAt(_ path: String) throws -> DiskFile {
     #if os(Windows)
@@ -1025,6 +1036,7 @@ func openFileAt(_ path: String) throws -> DiskFile {
     return DiskFile(handle: try openHandle(exact, access: genericRead, share: fileShareRead | fileShareWrite | fileShareDelete,
                                            disposition: openExisting, flags: 0))
     #else
+    try requireNoZero(path)
     let fd = openIn(AT_FDCWD, Array(path.utf8), O_RDONLY | O_CLOEXEC)
     if fd < 0 {
         throw systemFailure(errno)
@@ -1041,6 +1053,7 @@ func createFileAt(_ path: String) throws -> DiskFile {
     return DiskFile(handle: try openHandle(exact, access: genericWrite, share: fileShareRead | fileShareWrite | fileShareDelete,
                                            disposition: createNew, flags: fileFlagOpenReparsePoint))
     #else
+    try requireNoZero(path)
     let fd = openIn(AT_FDCWD, Array(path.utf8), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o666)
     if fd < 0 {
         throw systemFailure(errno)
@@ -1060,7 +1073,7 @@ func existsAt(_ path: String) -> Bool {
     return GetFileAttributesExW(exact + [0], GetFileExInfoStandard, &data)
     #else
     var info = stat()
-    return path.withCString { lstat($0, &info) } == 0
+    return !path.utf8.contains(0) && path.withCString { lstat($0, &info) } == 0
     #endif
 }
 
@@ -1073,6 +1086,7 @@ func isFolderAt(_ path: String) throws -> Bool {
     }
     return data.dwFileAttributes & fileAttributeDirectory != 0
     #else
+    try requireNoZero(path)
     var info = stat()
     let status = path.withCString { stat($0, &info) }
     if status != 0 {

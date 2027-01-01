@@ -123,12 +123,12 @@ public enum ScionicError: Error, Sendable, CustomStringConvertible {
 }
 
 /// Text as it is shown inside an error: in quotes, escaped against control
-/// characters, and no longer than 120 characters, so that an error never
-/// carries a whole input or injects log lines while still showing a full
-/// SHA3-512 root.
+/// and formatting characters, and no longer than 120 Unicode scalars, so that
+/// an error never carries a whole input or injects log lines while still
+/// showing a full SHA3-512 root.
 func quoted(_ text: String) -> String {
     var out = "\""
-    for scalar in text.prefix(120).unicodeScalars {
+    for scalar in text.unicodeScalars.prefix(120) {
         switch scalar.value {
         case 0x5C: // \
             out += "\\\\"
@@ -140,10 +140,15 @@ func quoted(_ text: String) -> String {
             out += "\\r"
         case 0x09: // \t
             out += "\\t"
-        case 0x00..<0x20, 0x7F:
+        case 0x00..<0x20, 0x7F, 0x80...0x9F:
             out += "\\u{\(String(scalar.value, radix: 16))}"
         default:
-            out.unicodeScalars.append(scalar)
+            switch scalar.properties.generalCategory {
+            case .control, .format, .lineSeparator, .paragraphSeparator:
+                out += "\\u{\(String(scalar.value, radix: 16))}"
+            default:
+                out.unicodeScalars.append(scalar)
+            }
         }
     }
     out += "\""

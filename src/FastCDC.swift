@@ -326,16 +326,21 @@ let firstWholeHash = FastCDC.minSize + gearWindow - 1
 /// `profile.maxSize` bytes. What comes after a chunk's end cannot change where
 /// the chunk ends.
 func fastCDCLengths(_ data: UnsafeRawBufferPointer, ended: Bool, threads: Int, profile: FastCDCProfile = .v1) -> [Int] {
-    let matches = threads > 1 ? matchesOnThreads(data, threads, profile: profile) : []
+    // Bytes that somebody chose so that they match everywhere are cut in
+    // order instead, which holds no matches at all.
+    let matches = threads > 1 ? matchesOnThreads(data, threads, profile: profile) : nil
     var lengths: [Int] = []
     lengths.reserveCapacity(data.count / profile.targetSize + 1)
     var start = 0
     var next = 0
     while start < data.count {
         let rest = UnsafeRawBufferPointer(rebasing: data[start...])
-        let length = threads > 1
-            ? boundaryFrom(rest, start: start, matches: matches, next: &next, profile: profile)
-            : fastCDCBoundary(rest, profile: profile)
+        let length: Int
+        if let matches {
+            length = boundaryFrom(rest, start: start, matches: matches, next: &next, profile: profile)
+        } else {
+            length = fastCDCBoundary(rest, profile: profile)
+        }
         // A chunk that runs to the end of what is held, and is shorter than the
         // longest, may end further on.
         if !ended && length == rest.count && length < profile.maxSize {
@@ -358,9 +363,17 @@ func fastCDC256kLengths(_ data: UnsafeRawBufferPointer, ended: Bool, threads: In
 /// on it.
 private let stretchesForEach = 8
 
+/// How many matches a stretch of `bytes` bytes may give before the search is
+/// given up: sixteen times what the loosest mask of any profile gives on
+/// average, and some more for a short stretch.
+private func mostMatches(_ bytes: Int) -> Int {
+    bytes / 4096 + 1024
+}
+
 /// Every match in `data` from `profile.firstWholeHash` on, in order, found by
-/// `threads` threads, which take its stretches one at a time.
-func matchesOnThreads(_ data: UnsafeRawBufferPointer, _ threads: Int, profile: FastCDCProfile = .v1) -> [Match] {
+/// `threads` threads, which take its stretches one at a time. `nil` where a
+/// stretch gives more than `mostMatches`.
+func matchesOnThreads(_ data: UnsafeRawBufferPointer, _ threads: Int, profile: FastCDCProfile = .v1) -> [Match]? {
     let count = data.count
     let firstWhole = profile.firstWholeHash
     guard count > firstWhole, let base = data.baseAddress else {
@@ -373,25 +386,34 @@ func matchesOnThreads(_ data: UnsafeRawBufferPointer, _ threads: Int, profile: F
     let stretches = (length + each - 1) / each
     let bytes = Unchecked(base.assumingMemoryBound(to: UInt8.self))
     let found = Shared([[Match]](repeating: [], count: stretches))
+    let givenUp = Shared(false)
     let dealer = Dealer(count: stretches)
     onWorkers(min(workers, stretches)) { _ in
-        while let stretch = dealer.take() {
+        while !givenUp.with({ $0 }), let stretch = dealer.take() {
             let from = firstWhole + stretch * each
-            let matches = findMatches(bytes.value, from: from, to: min(from + each, count), profile: profile)
+            guard let matches = findMatches(bytes.value, from: from, to: min(from + each, count), profile: profile) else {
+                givenUp.with { $0 = true }
+                return
+            }
             found.with { $0[stretch] = matches }
         }
+    }
+    if givenUp.with({ $0 }) {
+        return nil
     }
     return Array(found.with { $0 }.joined())
 }
 
 /// Every match among the bytes `data[from..<to]`, in order. `from` is at least
-/// 64, so that each of these bytes has the 63 before it in `data`.
+/// 64, so that each of these bytes has the 63 before it in `data`. `nil` where
+/// the stretch gives more than `mostMatches`.
 ///
 /// It rolls over four stretches side by side, as `scan` does, and notes every
 /// match of the four instead of stopping at the first.
-private func findMatches(_ data: UnsafePointer<UInt8>, from: Int, to: Int, profile: FastCDCProfile) -> [Match] {
+private func findMatches(_ data: UnsafePointer<UInt8>, from: Int, to: Int, profile: FastCDCProfile) -> [Match]? {
+    let most = mostMatches(to - from)
     var found: [Match] = []
-    fastCDCGear.withUnsafeBufferPointer { table in
+    let exceeded = fastCDCGear.withUnsafeBufferPointer { table -> Bool in
         let gear = table.baseAddress!
         let mask = profile.looseMask
         let strict = profile.strictMask
@@ -429,6 +451,9 @@ private func findMatches(_ data: UnsafePointer<UInt8>, from: Int, to: Int, profi
                 }
                 step += 2
             }
+            if found.count > most {
+                return true
+            }
             hash = h3
             at += 4 * stride
         }
@@ -436,9 +461,16 @@ private func findMatches(_ data: UnsafePointer<UInt8>, from: Int, to: Int, profi
             hash = roll(hash, data[at], gear)
             if hash & mask == 0 {
                 found.append(Match(at: at, strict: hash & strict == 0))
+                if found.count > most {
+                    return true
+                }
             }
             at += 1
         }
+        return false
+    }
+    if exceeded {
+        return nil
     }
     // The four stretches of a block give their matches side by side.
     found.sort { $0.at < $1.at }

@@ -163,7 +163,13 @@ public func diff(_ store: any Store, old: Root, new: Root, most: Int = Scionic.d
 /// The differences, sorted by path. Stops as soon as more than `most` changes
 /// or more than `maxDiffBytes` of change data are accumulated, and memoizes
 /// unique `(oldFolder, newFolder)` pairs so repeated subtrees are decoded once.
-private func findChanges(_ store: any Store, _ old: Root, _ new: Root, _ most: Int) throws -> [Change] {
+func findChanges(
+    _ store: any Store,
+    _ old: Root,
+    _ new: Root,
+    _ most: Int,
+    pairCacheLimit: UInt64 = maxPairCacheBytes
+) throws -> [Change] {
     guard old.alg == new.alg else {
         throw invalid("trees built with different hash algorithms cannot be compared")
     }
@@ -180,54 +186,79 @@ private func findChanges(_ store: any Store, _ old: Root, _ new: Root, _ most: I
     var changeBytes: UInt64 = 0
     var pairCache: [PairKey: PairDiff] = [:]
     var pairCacheBytes: UInt64 = 0
-    var pending: [(old: Target, new: Target, prefix: String, depth: Int)] = [(oldTop, newTop, "", 1)]
-    while let (oldFolder, newFolder, prefix, depth) = pending.popLast() {
-        if changes.count > most {
-            throw tooMany(most, changes.count)
-        }
-        if depth > Scionic.maxFolderDepth {
-            throw ScionicError.tooDeep(limit: Scionic.maxFolderDepth)
-        }
-        let key = PairKey(old: oldFolder, new: newFolder)
-        let pair: PairDiff
-        if let cached = pairCache[key] {
-            pair = cached
-        } else {
-            let computed = try diffFolderPair(store, oldFolder: oldFolder, newFolder: newFolder)
-            let nextCache = saturatingAddU64(pairCacheBytes, max(computed.approxBytes, 128))
-            if nextCache <= maxPairCacheBytes {
-                pairCacheBytes = nextCache
-                pairCache[key] = computed
-            }
-            pair = computed
-        }
-        for item in pair.local {
-            let path = prefix + item.name
-            let pathBytes = Array(path.utf8)
-            changeBytes = saturatingAddU64(
-                saturatingAddU64(changeBytes, UInt64(pathBytes.count)),
-                item.entryBytes
-            )
-            if changeBytes > maxDiffBytes {
-                throw tooManyBytes(changeBytes)
-            }
-            let change: Change
-            switch item {
-            case let .added(entry):
-                change = .added(path: path, entry: entry)
-            case let .removed(entry):
-                change = .removed(path: path, entry: entry)
-            case let .changed(oldEntry, newEntry):
-                change = .changed(path: path, old: oldEntry, new: newEntry)
-            }
-            changes.append((pathBytes, change))
+    // The pairs on the way down to the one that is compared, each with how many
+    // of its subfolders were entered and how long the path to it is. Only one
+    // path is held, however many subfolders are still to come.
+    var way: [(pair: PairDiff, entered: Int, length: Int)] = []
+    var path: [UInt8] = []
+    var next: PairKey? = PairKey(old: oldTop, new: newTop)
+    while true {
+        if let key = next {
+            next = nil
             if changes.count > most {
                 throw tooMany(most, changes.count)
             }
+            if way.count >= Scionic.maxFolderDepth {
+                throw ScionicError.tooDeep(limit: Scionic.maxFolderDepth)
+            }
+            let pair: PairDiff
+            if let cached = pairCache[key] {
+                pair = cached
+            } else {
+                let computed = try diffFolderPair(store, oldFolder: key.old, newFolder: key.new)
+                let bytes = max(computed.approxBytes, 128)
+                if bytes <= pairCacheLimit {
+                    if pairCacheBytes + bytes > pairCacheLimit {
+                        // Full: what was kept makes room, so that a pair that
+                        // comes again from here on is read once more, not each
+                        // time.
+                        pairCache.removeAll()
+                        pairCacheBytes = 0
+                    }
+                    pairCacheBytes += bytes
+                    pairCache[key] = computed
+                }
+                pair = computed
+            }
+            for item in pair.local {
+                let pathBytes = path + Array(item.name.utf8)
+                let path = String(decoding: pathBytes, as: UTF8.self)
+                changeBytes = saturatingAddU64(
+                    saturatingAddU64(changeBytes, UInt64(pathBytes.count)),
+                    item.entryBytes
+                )
+                if changeBytes > maxDiffBytes {
+                    throw tooManyBytes(changeBytes)
+                }
+                let change: Change
+                switch item {
+                case let .added(entry):
+                    change = .added(path: path, entry: entry)
+                case let .removed(entry):
+                    change = .removed(path: path, entry: entry)
+                case let .changed(oldEntry, newEntry):
+                    change = .changed(path: path, old: oldEntry, new: newEntry)
+                }
+                changes.append((pathBytes, change))
+                if changes.count > most {
+                    throw tooMany(most, changes.count)
+                }
+            }
+            way.append((pair, 0, path.count))
         }
-        for (name, oldChild, newChild) in pair.subfolders {
-            pending.append((oldChild, newChild, prefix + name + "/", depth + 1))
+        guard let last = way.last else {
+            break
         }
+        path.removeLast(path.count - last.length)
+        if last.entered == last.pair.subfolders.count {
+            way.removeLast()
+            continue
+        }
+        let child = last.pair.subfolders[last.entered]
+        way[way.count - 1].entered += 1
+        path.append(contentsOf: child.name.utf8)
+        path.append(UInt8(ascii: "/"))
+        next = PairKey(old: child.old, new: child.new)
     }
     // Sorted by the bytes of the paths, and where two changes share a path, a
     // removal before the addition that took its place.

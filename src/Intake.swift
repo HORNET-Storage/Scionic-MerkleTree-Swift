@@ -533,6 +533,16 @@ public final class Intake {
     private func drain() throws {
         let alg = root.alg
         while let target = pending.popLast() {
+            if let record {
+                let kind: Stored = target.kind == .folder ? .folderList : .fileList
+                if let size = try store.size(kind, target.hash), size > record.totals.listBytes {
+                    throw ScionicError.totalsMismatch(
+                        field: "list bytes",
+                        recorded: record.totals.listBytes,
+                        counted: saturatingAddU64(counted.listBytes, size)
+                    )
+                }
+            }
             switch target.kind {
             case .folder:
                 guard let bytes = try store.get(.folderList, target.hash) else {

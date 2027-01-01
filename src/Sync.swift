@@ -578,17 +578,19 @@ public func fetchFile(
     }
 
     // 1. Obtain and verify the FileList from the store or peer.
-    let list: FileList
+    var held: FileList?
     do {
-        if let held = try loadFile(store, file) {
-            try held.checkChunking(chunking)
-            list = held
-        } else {
-            list = try fetchFileList(store, file, chunking: chunking, from: peer)
-        }
+        held = try loadFile(store, file)
     } catch ScionicError.corrupt {
         try store.remove(.fileList, file.hash)
-        list = try fetchFileList(store, file, chunking: chunking, from: peer)
+    }
+    let list: FileList
+    var fetched: ArraySlice<UInt8>?
+    if let held {
+        try held.checkChunking(chunking)
+        list = held
+    } else {
+        (list, fetched) = try fetchFileList(file, chunking: chunking, from: peer)
     }
 
     // 2. Determine which unique chunks are missing from `store`.
@@ -626,6 +628,11 @@ public func fetchFile(
         }
         try store.remove(.chunk, item.hash)
         missing.append((UInt64(index), item))
+    }
+
+    // The list has passed its last check, so now it may be kept.
+    if let fetched {
+        try store.put(.fileList, file.hash, fetched)
     }
 
     // 3. Fetch missing chunks in pipelined contiguous ranges, verifying every
@@ -724,12 +731,14 @@ public func fetchFile(
     return list
 }
 
+/// Asks for a file's list, and gives the bytes that it came as too. The list is
+/// not kept here: `fetchFile` still has to hold it against itself and against
+/// the chunks that are held.
 private func fetchFileList(
-    _ store: any Store,
     _ file: Target,
     chunking: Chunking,
     from peer: any Peer
-) throws -> FileList {
+) throws -> (list: FileList, body: ArraySlice<UInt8>) {
     let most = min(chunking.countBounds(size: file.size).most, Scionic.maxListItems)
     let limit = max(saturatingAdd(saturatingMultiply(Int(clamping: most), file.alg.listItemBytes), 1), 2)
     let frame = try askOne(peer, .file(file.hash), limit: limit)
@@ -744,8 +753,7 @@ private func fetchFileList(
         throw ScionicError.sizeMismatch(what: "a file's list", expected: file.size, actual: list.size)
     }
     try list.checkChunking(chunking)
-    try store.put(.fileList, file.hash, body)
-    return list
+    return (list, body)
 }
 
 // MARK: - Reading from a peer
@@ -1231,7 +1239,14 @@ private func verifyStreamBundleFooter(
             | UInt32(raw[lenPos + 1]) << 16
             | UInt32(raw[lenPos + 2]) << 8
             | UInt32(raw[lenPos + 3])
-        try validateFrameBounds(alg: alg, framesEnd: framesEnd, tag: tag, frameOffset: frameOffset, frameLen: frameLen)
+        try validateFrameBounds(
+            alg: alg,
+            framesEnd: framesEnd,
+            listBytes: summary.record.totals.listBytes,
+            tag: tag,
+            frameOffset: frameOffset,
+            frameLen: frameLen
+        )
         if idx == 0 {
             guard tag == FrameTag.record,
                   frameOffset == UInt64(Scionic.bundleMagic.count),

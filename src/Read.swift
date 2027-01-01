@@ -122,6 +122,10 @@ public func readFile(_ store: any Store, _ file: Target, maxBytes: UInt64) throw
 /// Swift stops the process when it cannot have the memory it asks for. A small
 /// tree can stand for a file far larger than any memory, one chunk used over
 /// and over, so its size is tried first, and an error is given instead.
+///
+/// Not optimized: the optimizer takes out memory that is asked for, not used
+/// and given back, and says that it was had.
+@_optimize(none) @inline(never)
 func canAllocate(_ count: UInt64) -> Bool {
     guard count > 0 else {
         return true
@@ -266,7 +270,7 @@ public func unwritableOnWindows(_ name: String) -> String? {
 }
 
 private func unwritableError(_ name: String, _ reason: String) -> ScionicError {
-    .unwritableName(name: String(name.prefix(80)), reason: reason)
+    .unwritableName(name: String(name.unicodeScalars.prefix(80)), reason: reason)
 }
 
 extension Scionic {

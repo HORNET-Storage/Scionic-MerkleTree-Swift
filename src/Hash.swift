@@ -358,7 +358,7 @@ public struct Root: Hashable, Comparable, Sendable, Codable, CustomStringConvert
             if containsASCIINsec1(text) {
                 return .invalidRoot("<redacted nsec>")
             }
-            return .invalidRoot(String(text.prefix(120)))
+            return .invalidRoot(String(text.unicodeScalars.prefix(120)))
         }
         let count = text.utf8.count
         guard count == 66 || count == 117 else {
