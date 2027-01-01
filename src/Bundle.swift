@@ -109,23 +109,19 @@ private func headerSkip(_ kind: Stored) -> Int {
 }
 
 @inline(__always)
-private func readU32BE(_ raw: [UInt8], at offset: Int) -> UInt32 {
-    UInt32(raw[offset]) << 24
-        | UInt32(raw[offset + 1]) << 16
-        | UInt32(raw[offset + 2]) << 8
-        | UInt32(raw[offset + 3])
+func readU32BE(_ raw: [UInt8], at offset: Int) -> UInt32 {
+    precondition(offset >= 0 && offset + 4 <= raw.count)
+    return raw.withUnsafeBytes {
+        UInt32(bigEndian: $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
+    }
 }
 
 @inline(__always)
-private func readU64BE(_ raw: [UInt8], at offset: Int) -> UInt64 {
-    UInt64(raw[offset]) << 56
-        | UInt64(raw[offset + 1]) << 48
-        | UInt64(raw[offset + 2]) << 40
-        | UInt64(raw[offset + 3]) << 32
-        | UInt64(raw[offset + 4]) << 24
-        | UInt64(raw[offset + 5]) << 16
-        | UInt64(raw[offset + 6]) << 8
-        | UInt64(raw[offset + 7])
+func readU64BE(_ raw: [UInt8], at offset: Int) -> UInt64 {
+    precondition(offset >= 0 && offset + 8 <= raw.count)
+    return raw.withUnsafeBytes {
+        UInt64(bigEndian: $0.loadUnaligned(fromByteOffset: offset, as: UInt64.self))
+    }
 }
 
 @inline(__always)

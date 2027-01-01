@@ -1202,14 +1202,7 @@ private func verifyStreamBundleFooter(
 
     var countBytes = [UInt8](repeating: 0, count: 8)
     try readBundleExact(source, &countBytes)
-    let entryCount = UInt64(countBytes[0]) << 56
-        | UInt64(countBytes[1]) << 48
-        | UInt64(countBytes[2]) << 40
-        | UInt64(countBytes[3]) << 32
-        | UInt64(countBytes[4]) << 24
-        | UInt64(countBytes[5]) << 16
-        | UInt64(countBytes[6]) << 8
-        | UInt64(countBytes[7])
+    let entryCount = readU64BE(countBytes, at: 0)
     guard entryCount == expectedEntries,
           entryCount <= framesSeen,
           bundleCheck.uniqueFrames == expectedEntries else {
@@ -1226,19 +1219,9 @@ private func verifyStreamBundleFooter(
         let tag = raw[0]
         let digest = Array(raw[1..<(1 + dlen)])
         let offPos = 1 + dlen
-        let frameOffset = UInt64(raw[offPos]) << 56
-            | UInt64(raw[offPos + 1]) << 48
-            | UInt64(raw[offPos + 2]) << 40
-            | UInt64(raw[offPos + 3]) << 32
-            | UInt64(raw[offPos + 4]) << 24
-            | UInt64(raw[offPos + 5]) << 16
-            | UInt64(raw[offPos + 6]) << 8
-            | UInt64(raw[offPos + 7])
+        let frameOffset = readU64BE(raw, at: offPos)
         let lenPos = offPos + 8
-        let frameLen = UInt32(raw[lenPos]) << 24
-            | UInt32(raw[lenPos + 1]) << 16
-            | UInt32(raw[lenPos + 2]) << 8
-            | UInt32(raw[lenPos + 3])
+        let frameLen = readU32BE(raw, at: lenPos)
         try validateFrameBounds(
             alg: alg,
             framesEnd: framesEnd,
@@ -1283,22 +1266,8 @@ private func verifyStreamBundleFooter(
     if idxOverflow {
         throw ScionicError.sizeOverflow(field: "bundle offset")
     }
-    let trailerCount = UInt64(trailer[4]) << 56
-        | UInt64(trailer[5]) << 48
-        | UInt64(trailer[6]) << 40
-        | UInt64(trailer[7]) << 32
-        | UInt64(trailer[8]) << 24
-        | UInt64(trailer[9]) << 16
-        | UInt64(trailer[10]) << 8
-        | UInt64(trailer[11])
-    let trailerIndexOffset = UInt64(trailer[12]) << 56
-        | UInt64(trailer[13]) << 48
-        | UInt64(trailer[14]) << 40
-        | UInt64(trailer[15]) << 32
-        | UInt64(trailer[16]) << 24
-        | UInt64(trailer[17]) << 16
-        | UInt64(trailer[18]) << 8
-        | UInt64(trailer[19])
+    let trailerCount = readU64BE(trailer, at: 4)
+    let trailerIndexOffset = readU64BE(trailer, at: 12)
     guard trailer[0] == alg.code,
           trailer[1] == 0, trailer[2] == 0, trailer[3] == 0,
           trailerCount == entryCount,
